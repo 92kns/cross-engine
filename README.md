@@ -38,6 +38,8 @@ ln -s "$PWD/cross-engine/cross-engine.py" ~/.local/bin/cross-engine
 cross-engine doctor
 ```
 
+`~/.local/bin` (or wherever you link it) needs to be on your `PATH`. This also matters for agents: with `cross-engine` on `PATH` they call it by name, like any installed CLI. Without it they fall back to `python3 /path/cross-engine.py` or `uv run`, which permission systems treat as running arbitrary code and keep asking about.
+
 Optional: [searchfox-cli](https://github.com/padenot/searchfox-cli) enables `define`, `calls-to`, `calls-from` and `field-layout` for gecko and webkit, and for gecko also `calls-between`, `can-gc`, `function-at`, `spec-refs`, and `gecko sf <args>`, which passes any searchfox-cli arguments through (for `--blame`, release trees with `-R`, file-type filters). cross-engine looks for it on `PATH`, `~/.mozbuild/bin` and `~/.cargo/bin`.
 
 ## Usage
