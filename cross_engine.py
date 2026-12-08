@@ -32,7 +32,7 @@ from pathlib import Path
 if sys.version_info < (3, 13):  # noqa: UP036 (friendly error on old Pythons)
     sys.exit(
         f"cross-engine needs Python 3.13+ (this is {sys.version.split()[0]}).\n"
-        "Run it with uv instead: uv run cross-engine.py ..."
+        "Install it with uv instead: uv tool install git+https://github.com/92kns/cross-engine"
     )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -1758,6 +1758,48 @@ def cmd_chromium(engine: str, argv: list[str]) -> int:
     return call_backend(chromium.main, argv)
 
 
+# Targets that exist in every engine, so an empty answer means a broken backend.
+DOCTOR_FIND = {
+    "gecko": "ResizeObserver.webidl",
+    "blink": "resize_observer_entry",
+    "webkit": "ResizeObserver.h",
+}
+DOCTOR_CAT = {
+    "gecko": "dom/webidl/ResizeObserver.webidl",
+    "blink": "third_party/blink/renderer/core/resize_observer/resize_observer.h",
+    "webkit": "Source/WebCore/page/ResizeObserver.h",
+}
+DOCTOR_CAT_FN = {
+    "gecko": lambda p: gecko_cat(p, None),
+    "blink": chromium.fetch_file_contents,
+    "webkit": webkit.fetch_file_contents,
+}
+
+
+def _doctor_engine(engine: str) -> list[tuple[str, str | None, str]]:
+    """Run search, find and cat; return (check, error or None, detail)."""
+    out: list[tuple[str, str | None, str]] = []
+    path = DEFAULT_PATHS.get(engine, "")
+    q = Query("ResizeObserver", "term")
+    for check, res in (
+        ("search", search_engine(engine, q, path, 1, False)),
+        ("find", find_engine(engine, DOCTOR_FIND[engine], path, 1)),
+    ):
+        if res.error:
+            out.append((check, res.error, ""))
+        elif not res.rows:
+            out.append((check, "no results for a query that should match", ""))
+        else:
+            out.append((check, None, res.rows[0].source))
+    try:
+        lines = DOCTOR_CAT_FN[engine](DOCTOR_CAT[engine])
+        err = None if any(line.strip() for line in lines) else "empty file"
+        out.append(("cat", err, f"{len(lines)} lines"))
+    except (RuntimeError, ValueError, OSError, urllib.error.URLError) as exc:
+        out.append(("cat", str(exc), ""))
+    return out
+
+
 def cmd_doctor() -> int:
     ok = True
     py = sys.version_info
@@ -1768,22 +1810,17 @@ def cmd_doctor() -> int:
         + (paint(cli, "green") if cli else paint("missing (optional)", "dim"))
         + "\n"
     )
-    sys.stdout.write("\nlive check (query: ResizeObserver, 1 result each)\n")
-    q = Query("ResizeObserver", "term")
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        results = list(
-            pool.map(
-                lambda e: search_engine(e, q, DEFAULT_PATHS.get(e, ""), 1, False),
-                ENGINES,
-            )
-        )
-    for res in results:
-        if res.error:
-            ok = False
-            sys.stdout.write(f"  {res.engine:<8} {paint('FAIL ' + res.error, 'red')}\n")
-        else:
-            src = res.rows[0].source if res.rows else "no results"
-            sys.stdout.write(f"  {res.engine:<8} {paint('ok', 'green')} ({src})\n")
+    sys.stdout.write("\nlive check (search, find, cat per engine)\n")
+    with ThreadPoolExecutor(max_workers=len(ENGINES)) as pool:
+        results = list(pool.map(_doctor_engine, ENGINES))
+    for engine, checks in zip(ENGINES, results, strict=True):
+        for check, err, detail in checks:
+            if err:
+                ok = False
+                status = paint(f"FAIL {err}", "red")
+            else:
+                status = paint("ok", "green") + (f" ({detail})" if detail else "")
+            sys.stdout.write(f"  {engine:<8} {check:<7} {status}\n")
     return 0 if ok else 1
 
 
@@ -1927,7 +1964,8 @@ def main(argv: list[str]) -> int:
     return 1
 
 
-if __name__ == "__main__":
+def run() -> None:
+    """Console-script entry point (`cross-engine`)."""
     try:
         code = main(sys.argv[1:])
         sys.stdout.flush()  # surface a broken pipe here, not at exit
@@ -1938,3 +1976,7 @@ if __name__ == "__main__":
         # Output was piped to something like `head` that exited early.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         sys.exit(0)
+
+
+if __name__ == "__main__":
+    run()

@@ -171,6 +171,11 @@ def extract_json(response_text: str) -> Any:
     return json.loads(m.group(0))
 
 
+# CR_SEARCH_DEBUG=1 prints raw batch responses to stderr (the real HTTP status
+# of a failed call is inside the envelope, not on the outer response).
+DEBUG = bool(os.environ.get("CR_SEARCH_DEBUG"))
+
+
 def _send_batch(
     build: Callable[[str], tuple[str, str]], timeout: float
 ) -> dict[str, Any]:
@@ -195,7 +200,11 @@ def _send_batch(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
                 raise RuntimeError(f"API request failed: {resp.status} {resp.reason}")
-            raw = extract_json(resp.read().decode())
+            text = resp.read().decode()
+        if DEBUG:
+            sys.stderr.write(f"--- grimoire batch response (attempt {attempt + 1})\n")
+            sys.stderr.write(text[:4000] + "\n")
+        raw = extract_json(text)
         err = raw.get("error") if isinstance(raw, dict) else None
         if not err:
             return raw

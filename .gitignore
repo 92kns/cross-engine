@@ -2,3 +2,6 @@ __pycache__/
 .ruff_cache/
 .claude/
 feedback-*.md
+build/
+*.egg-info/
+uv.lock

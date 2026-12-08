@@ -1,3 +1,23 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cross-engine"
+version = "0.2.0"
+description = "Compare how Gecko, Blink and WebKit implement things, side by side"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"
+dependencies = []
+
+[project.scripts]
+cross-engine = "cross_engine:run"
+
+[tool.setuptools]
+py-modules = ["cross_engine", "chromium", "webkit"]
+
 [tool.ruff]
 target-version = "py313"
 line-length = 88

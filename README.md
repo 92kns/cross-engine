@@ -21,7 +21,7 @@ testing/web-platform/meta/.../anchor-animation-dynamic-default.html.ini:3: Anima
 == webkit  baseline: 0 failing, 1 passing subtests
 ```
 
-Stdlib-only Python 3.13+, no dependencies to install. If your `python3` is older (macOS ships 3.9), [uv](https://docs.astral.sh/uv/) fetches 3.13 for you: `uv run cross-engine.py ...`.
+Stdlib-only Python 3.13+, no dependencies.
 
 | Engine | Backend |
 | --- | --- |
@@ -33,12 +33,20 @@ Stdlib-only Python 3.13+, no dependencies to install. If your `python3` is older
 ## Install
 
 ```
-git clone https://github.com/92kns/cross-engine
-ln -s "$PWD/cross-engine/cross-engine.py" ~/.local/bin/cross-engine
+uv tool install git+https://github.com/92kns/cross-engine
 cross-engine doctor
 ```
 
-`~/.local/bin` (or wherever you link it) needs to be on your `PATH`. This also matters for agents: with `cross-engine` on `PATH` they call it by name, like any installed CLI. Without it they fall back to `python3 /path/cross-engine.py` or `uv run`, which permission systems treat as running arbitrary code and keep asking about.
+[uv](https://docs.astral.sh/uv/) picks a suitable Python, puts `cross-engine` in `~/.local/bin` (make sure that is on your `PATH`), and `uv tool upgrade cross-engine` updates it. `pipx install git+https://github.com/92kns/cross-engine` works too.
+
+To hack on it, install from a clone instead, so your edits take effect immediately:
+
+```
+git clone https://github.com/92kns/cross-engine
+uv tool install --editable ./cross-engine
+```
+
+Having `cross-engine` on `PATH` matters for agents: they call it by name, like any installed CLI. Run as `python3 cross_engine.py` or `uv run`, permission systems treat it as arbitrary code and keep asking.
 
 Optional: [searchfox-cli](https://github.com/padenot/searchfox-cli) enables `define`, `calls-to`, `calls-from` and `field-layout` for gecko and webkit, and for gecko also `calls-between`, `can-gc`, `function-at`, `spec-refs`, and `gecko sf <args>`, which passes any searchfox-cli arguments through (for `--blame`, release trees with `-R`, file-type filters). cross-engine looks for it on `PATH`, `~/.mozbuild/bin` and `~/.cargo/bin`.
 
@@ -173,6 +181,8 @@ All three indexes track main, so line numbers can differ by a few hours of commi
 | `CROSS_ENGINE_SEARCHFOX` | `https://searchfox.org` |
 | `CROSS_ENGINE_TIMEOUT` | `60` (seconds, gecko) |
 | `CR_SEARCH_PROJECT` / `CR_SEARCH_REPO` | `chromium` / `chromium/src` |
+| `CR_SEARCH_API_KEY` | built-in key (source.chromium.org; override if it starts returning 401) |
+| `CR_SEARCH_DEBUG` | unset (`1` prints raw source.chromium.org responses to stderr) |
 | `SRC_ACCESS_TOKEN` | none (Sourcegraph token for webkit; raises rate limits) |
 
 Run `cross-engine chromium -h` or `cross-engine webkit -h` for the rest.
