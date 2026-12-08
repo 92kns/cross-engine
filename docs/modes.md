@@ -1,0 +1,41 @@
+# How each backend and compare mode works
+
+Read this before changing a backend or a `compare` mode.
+
+## Backends
+
+- gecko: `GET {searchfox}/{tree}/search?q=&path=&case=&regexp=`, `Accept: application/json`.
+  Groups (normal/test/third_party/generated; skip `*`-prefixed keys) map a label
+  ("Definitions (X)", "Uses (X)", "Textual Occurrences") to files with 1-based `lno`.
+- gecko cat: raw.githubusercontent.com `mozilla-firefox/firefox` (no auth). gecko ls: GitHub
+  contents API (60/hour unauthenticated). gecko/webkit find: searchfox `q=path:<name>`, which
+  returns a "Files" label with no `lines`.
+- `SEARCHFOX_CLI_CMDS` (define, calls-*, can-gc, function-at, spec-refs, ...) and `gecko sf`
+  (raw passthrough, adds `-R` unless given) go to `searchfox-cli` (optional), argv list, no shell.
+- chromium/blink: search, find (`/v1/contents/suggest`) and history go through the `/batch`
+  envelope (`chromium._send_batch`); cat and ls use gRPC-web (`fetch_grpc_web`). Search and
+  find only cover main; cat/ls/log take `--ref`.
+
+## compare
+
+- Each mode (`MODES`, `cmd_compare`) is one function per engine that returns an
+  `EngineResult`, wrapped in `run_engine` so errors become an `errors` entry.
+- Vendored code is hidden unless `--all`. Rows carry `vendored` (from `VENDORED_PATH` or
+  searchfox's third_party/generated groups), and `run_engine` drops them and notes how many.
+  chromium (not blink) adds `-file:third_party/` to the query instead, because vendored LLVM
+  copies can fill every page of results.
+- "start here" (`DOC_BUILD`, in `run_engine`): docs/build paths among the content hits.
+- `--flag` (`flag_engine`): fetches the three flag files whole (`FLAG_FILES`) and parses them
+  with small line-based parsers (`gecko_flags` tracks `#if` blocks, `blink_flags` reads
+  `name:`/`status:` from JSON5, `webkit_flags` reads top-level keys and `defaultValue`). Status
+  meanings are in `GECKO_VALUES`, `BLINK_STATUS`, `WEBKIT_STATUS`. The Blink fetch retries
+  once on a 401.
+- `--news`/`--history`: GitHub commit search (`commit_search`, `GITHUB_REPOS`); with a path,
+  `path_history` (GitHub commits API, or Grimoire history for chromium/blink).
+- `--idl`: `IDL_DEF` regex per backend, then `idl_block` + `idl_members` on the fetched file.
+  WPT's `interfaces/*.idl` copies are the spec column (`_is_spec_copy`).
+- `--spec`: `spec_regex` builds host + `\S*#` + fragment; `_rx` escapes only regex
+  metacharacters (some backends reject `\#` and `\-`).
+- `--wpt`: `wpt_engine` first checks that the test exists in the engine's WPT copy, then
+  reads Gecko meta `.ini`, Blink/WebKit `TestExpectations` and `-expected.txt` baselines.
+- `--brief`: runs flags, find, defs and IDL per engine in one thread pool.
