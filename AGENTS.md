@@ -6,7 +6,13 @@
   - `webkit.py`: WebKit client and CLI (searchfox wubkat first, Sourcegraph fallback,
     GitHub raw for cat).
   - `cross_engine_core.py`: backend protocol, requests, results and execution.
+  - `cross_engine_parsers.py`: portable queries, IDL, flag and WPT parsing.
   - `cross_engine_output.py` and `cross_engine_doctor.py`: rendering and diagnostics.
+  - `cross_engine_local.py`: offline adapter. Keep local requests offline including nested lookups.
+  - `cross_engine_perf.py`, `cross_engine_interop.py`, `cross_engine_diff.py`,
+    `cross_engine_owners.py`, `cross_engine_history.py`: research modes.
+  - `cross_engine_cache.py`: opt-in SQLite store. Public, complete responses only.
+  - `cross_engine_mcp.py`: read-only stdio protocol. Roots are fixed at startup.
   - `tests/test_*.py`: offline tests (mocked HTTP).
 - Backend and compare-mode internals: `docs/modes.md`. Read it before changing either.
 - `chromium.py` vs upstream (fork at `~/perf/chromium-search`): adds ls/log/repos,

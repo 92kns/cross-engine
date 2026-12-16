@@ -71,7 +71,7 @@ Do not push or publish.
   issue references in matching commits plus a tracker search link. Label linked
   issue coverage as incomplete until direct search is supported. Normalize
   ID, title, status, date, source and URL where available.
-- [ ] **8. MCP and release (High).** cross-engine mcp serves read-only JSON-RPC
+- [x] **8. MCP and release (High).** cross-engine mcp serves read-only JSON-RPC
   over stdio with the same services and versioned results. Expose comparison,
   search, file, performance, interoperability, timeline, ownership, bug and
   health tools. Explicit online requests and startup-configured local roots only.
@@ -98,10 +98,22 @@ applicable.
 
 ## Current state
 
-M1 passed 36 offline tests, wheel smoke test and nine live probes (Blink via mirror). Next is local checkout support.
-M2 checked local Firefox IntersectionObserver and isolated checkout tests. Next is performance research.
-M3 passed ranking fixtures and live IntersectionObserver searches across all three engines. Next is caching.
-M4 verified cache expiry, concurrent access, offline hits, bypass, exclusion and eviction. Next is WPT interoperability.
-M5 verified 566 live CSS anchor test files with 565 shared in the sampled run. Next are differences and ownership.
-M6 verified local Firefox ResizeObserver declaration, flag, component and history evidence plus ownership rule fixtures. Next are timelines and bugs.
-M7 passed timeline and bug probes. Chromium indexed history can start after published support. Next is MCP and 0.3.0 verification.
+All eight milestones implemented locally. Version 0.3.0 is ready for review.
+No tag, push or publication has been performed.
+
+- M1 preserved baseline behavior, added schema fixtures and passed nine live
+  probes. Blink required its mirror while Grimoire returned 401.
+- M2 confirmed offline Firefox working-tree searches and isolated root tests.
+- M3 verified ranking fixtures and live IntersectionObserver searches.
+- M4 checked expiry, concurrent access, offline hits, bypass and eviction.
+- M5 compared 566 CSS anchor test files, 565 shared in the sampled run.
+- M6 verified local Firefox ResizeObserver declarations, flags, components
+  and contributors. Live diff found four shared member names.
+- M7 checked public timelines and issues. Chromium indexed history can start
+  after published support. Linked bugs are incomplete.
+- M8 verified a clean wheel installation, comparison schema samples, MCP
+  lifecycle, CLI parity, configured file reads and rejected escapes.
+
+Release review should account for source indexing delays, approximate ownership
+rules, aggregate WPT counts and the distinction between commit mentions and
+published release evidence.

@@ -3,8 +3,11 @@
 import json
 import os
 import sys
+from dataclasses import dataclass
 
-from cross_engine_core import SCHEMA_VERSION, EngineResult, Query
+import cross_engine_diff
+from cross_engine_core import SCHEMA_VERSION, EngineResult, Query, Request
+from cross_engine_parsers import FLAG_FILES
 
 _color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
 _CODES = {"bold": "1", "dim": "2", "red": "31", "green": "32", "cyan": "36"}
@@ -219,3 +222,54 @@ def print_compare(results: list[EngineResult], paths: dict[str, str]) -> None:
                 continue
             loc = paint(r.location(), "green")
             sys.stdout.write(f"{loc}: {r.text}\n" if r.text else f"{loc}\n")
+
+
+@dataclass
+class Report:
+    request: Request
+    results: list[EngineResult]
+    spec_path: str
+    spec: list[str]
+    parts: dict | None = None
+
+    @property
+    def ok(self) -> bool:
+        return any(not r.error for r in self.results)
+
+    def as_dict(self) -> dict:
+        req = self.request
+        if self.parts is not None:
+            return brief_json(req.raw, self.parts, self.spec_path, self.spec)
+        payload = comparison_json(
+            req.mode, req.raw, req.query, self.results, self.spec_path, self.spec
+        )
+        if req.mode == "diff":
+            payload["diff"] = cross_engine_diff.matrix(
+                self.results, self.spec_path, self.spec
+            )
+            if self.spec_path:
+                payload["spec_idl"] = self.spec_path
+        return payload
+
+
+def display_report(report: Report, paths: dict[str, str]) -> None:
+    mode = report.request.mode
+    results, spec_path, spec = report.results, report.spec_path, report.spec
+    if report.parts is not None:
+        print_brief(report.request.raw, report.parts, spec_path, spec)
+        return
+    if mode == "diff":
+        print_compare(results, {})
+        cross_engine_diff.print_matrix(
+            cross_engine_diff.matrix(results, spec_path, spec)
+        )
+        if spec_path:
+            print(f"Spec IDL: {spec_path}")
+    elif mode == "flag":
+        print_flags(results, FLAG_FILES)
+    elif mode == "idl":
+        print_idl(results, spec_path, spec)
+    else:
+        print_compare(
+            results, paths if mode in ("search", "defs", "find", "spec") else {}
+        )

@@ -118,7 +118,7 @@ def run_engine(
     except TimeoutError:
         return EngineResult(engine, error="timed out")
     except BACKEND_ERRORS as exc:
-        return EngineResult(engine, error=str(exc))
+        return EngineResult(engine, error=str(exc) or type(exc).__name__)
     fallback = chromium.take_fallback_notes()
     if fallback:
         res.notes += fallback

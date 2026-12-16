@@ -112,22 +112,25 @@ def cmd_doctor(argv: list[str], backends: list[Backend], cli: str | None) -> int
         found = paint(cli, "green") if cli else paint("missing (optional)", "dim")
         print(f"{'searchfox-cli':<15} {found}")
         print("\nlive check (search, find, cat per engine)")
+    report = doctor_report(backends, cli)
+    if args.json:
+        write_json(report)
+    else:
+        for item in report["checks"]:
+            _print_check(item, args.verbose)
+    return 0 if report["ok"] else 1
+
+
+def doctor_report(backends: list[Backend], cli: str | None) -> dict:
     with ThreadPoolExecutor(max_workers=len(backends)) as pool:
         checks = [
             item for group in pool.map(_doctor_engine, backends) for item in group
         ]
     ok = all(item["ok"] for item in checks)
-    if args.json:
-        write_json(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "python": version,
-                "searchfox_cli": cli,
-                "ok": ok,
-                "checks": checks,
-            }
-        )
-    else:
-        for item in checks:
-            _print_check(item, args.verbose)
-    return 0 if ok else 1
+    return dict(
+        schema_version=SCHEMA_VERSION,
+        python=platform.python_version(),
+        searchfox_cli=cli,
+        ok=ok,
+        checks=checks,
+    )

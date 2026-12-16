@@ -52,6 +52,7 @@ from cross_engine_cache import (
 from cross_engine_common import RemoteFileNotFound, positive_limit
 from cross_engine_core import (
     BACKEND_ERRORS,
+    SCHEMA_VERSION,
     Backend,
     EngineResult,
     Query,
@@ -61,25 +62,43 @@ from cross_engine_core import (
     is_vendored,
     run_engine,
 )
-from cross_engine_doctor import cmd_doctor
+from cross_engine_doctor import cmd_doctor, doctor_report
 from cross_engine_history import bugs, timeline
 from cross_engine_interop import interop
 from cross_engine_local import LocalBackend, add_roots, root_for, single_local
+from cross_engine_mcp import cmd_mcp
 from cross_engine_output import (
-    brief_json,
-    comparison_json,
+    Report,
+    display_report,
     note,
     paint,
-    print_brief,
-    print_compare,
-    print_flags,
-    print_idl,
     write_json,
 )
 from cross_engine_owners import owners
+from cross_engine_parsers import (
+    FLAG_FILES,
+    IDL_DEF,
+    NOT_PASS,
+    WPT_ROOTS,
+    _count_baseline,
+    _is_spec_copy,
+    _norm,
+    _wpt_base,
+    blink_flags,
+    gecko_flags,
+    idl_block,
+    idl_members,
+    parse_query,
+    query_for_chromium,
+    query_for_webkit,
+    spec_regex,
+    split_case,
+    webkit_flags,
+    wpt_test_path,
+)
 from cross_engine_perf import perf
 
-VERSION = "cross-engine/0.2"
+VERSION = "cross-engine/0.3.0"
 SEARCHFOX = os.environ.get("CROSS_ENGINE_SEARCHFOX", "https://searchfox.org")
 GECKO_TREE = os.environ.get("CROSS_ENGINE_GECKO_TREE", "firefox-main")
 GECKO_GITHUB = "mozilla-firefox/firefox"  # official git repo; raw files and ls
@@ -103,58 +122,6 @@ SEARCHFOX_CLI_CMDS = (
 GROUP_ORDER = ("normal", "test", "third_party", "generated")
 # searchfox puts these result groups aside; compare hides them by default.
 VENDORED_GROUPS = ("third_party", "generated")
-
-# Query model shared by compare
-# ---------------------------------------------------------------------------
-
-
-_CASE = re.compile(r"(^|\s)case:yes(?=\s|$)")
-
-
-def split_case(raw: str) -> tuple[str, bool]:
-    stripped = _CASE.sub(" ", raw)
-    return stripped.strip(), stripped != raw
-
-
-def parse_query(raw: str) -> Query:
-    q, case = split_case(raw.strip())
-    if len(q) >= 2 and q.startswith("/") and q.endswith("/"):
-        return Query(q[1:-1], "regex", case)
-    if len(q) >= 2 and q.startswith('"') and q.endswith('"') and '"' not in q[1:-1]:
-        return Query(q[1:-1], "phrase", case)
-    if q and not re.search(r"\s", q) and ":" not in q.replace("::", ""):
-        return Query(q, "term", case)
-    raise ValueError(
-        'compare takes one term, a "phrase" or a /regex/, plus optional case:yes.\n'
-        "For other queries, search one engine: "
-        "cross-engine gecko|chromium|webkit '<query>'.\n"
-        "To compare file names instead, use: cross-engine compare --find <name>"
-    )
-
-
-def query_for_webkit(q: Query, path: str) -> str:
-    parts = ["case:yes"] if q.case else []
-    if path:
-        parts.append(f"file:^{path.strip('/')}/")
-    if q.mode == "regex":
-        parts.append(f"/{q.text}/")
-    elif q.mode == "phrase":
-        parts.append(f'"{q.text}"')
-    else:
-        parts.append(q.text)
-    return " ".join(parts)
-
-
-def query_for_chromium(q: Query) -> str:
-    # Grimoire treats bare text as a regex, so escape literal terms.
-    if q.mode == "regex":
-        body = q.text
-    elif q.mode == "phrase":
-        body = f'"{q.text}"'
-    else:
-        body = re.escape(q.text)
-    return f"case:yes {body}" if q.case else body
-
 
 # ---------------------------------------------------------------------------
 # searchfox (Gecko, and WebKit file-name search)
@@ -463,172 +430,6 @@ def find_engine(
 # Feature flags (compare --flag)
 # ---------------------------------------------------------------------------
 
-FLAG_FILES = {
-    "gecko": "modules/libpref/init/StaticPrefList.yaml",
-    "blink": "third_party/blink/renderer/platform/runtime_enabled_features.json5",
-    "webkit": "Source/WTF/Scripts/Preferences/UnifiedWebPreferences.yaml",
-}
-FLAG_FILES["chromium"] = FLAG_FILES["blink"]
-
-# What each engine's status values mean, for the summary column.
-GECKO_VALUES = {
-    "true": "on",
-    "false": "off",
-    "@IS_NIGHTLY_BUILD@": "Nightly only",
-    "@IS_NOT_NIGHTLY_BUILD@": "off in Nightly",
-    "@IS_EARLY_BETA_OR_EARLIER@": "Nightly and early Beta",
-    "@IS_NOT_RELEASE_OR_BETA@": "Nightly and Dev Edition",
-    "@IS_NIGHTLY_OR_DEV_EDITION@": "Nightly and Dev Edition",
-    "@IS_ANDROID@": "Android only",
-    "@IS_NOT_ANDROID@": "not on Android",
-    "@IS_NOT_MOBILE@": "desktop only",
-}
-BLINK_STATUS = {
-    "stable": "on",
-    "experimental": "experimental web platform features flag",
-    "test": "tests only",
-    "": "off (no status)",
-}
-WEBKIT_STATUS = {
-    "stable": "on",
-    "mature": "on (mature)",
-    "preview": "Safari Technology Preview",
-    "testable": "tests only",
-    "developer": "developer setting",
-    "unstable": "off (unstable)",
-    "internal": "internal setting",
-    "embedder": "embedder setting",
-}
-
-
-def _norm(text: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", text.lower())
-
-
-def gecko_flags(lines: list[str], term: str) -> list[dict]:
-    """Parse StaticPrefList.yaml: `- name:` entries, tracking #if blocks."""
-    out: list[dict] = []
-    conds: list[str] = []
-    cur: dict | None = None
-    for i, line in enumerate(lines, 1):
-        directive = re.match(r"#(if|ifdef|ifndef|elif|else|endif)\b\s*(.*)", line)
-        if directive:
-            kind, arg = directive.groups()
-            if kind in ("if", "ifdef", "ifndef"):
-                conds.append(f"#{kind} {arg}".strip())
-            elif kind in ("elif", "else") and conds:
-                conds[-1] = f"#{kind} {arg}".strip() + f" (of {conds[-1]})"
-            elif kind == "endif" and conds:
-                conds.pop()
-            continue
-        m = re.match(r"- name: (\S+)", line)
-        if m:
-            cur = None
-            if term in _norm(m.group(1)):
-                cur = {
-                    "name": m.group(1),
-                    "line": i,
-                    "value": "",
-                    "type": "",
-                    "cond": list(conds),
-                }
-                out.append(cur)
-            continue
-        if cur is not None:
-            t = re.match(r"\s+type:\s*(\S+)", line)
-            if t:
-                cur["type"] = t.group(1)
-            v = re.match(r"\s+value:\s*(.*)", line)
-            if v:
-                cur["value"] = v.group(1).strip()
-                cur["cond"] = list(conds)
-    for e in out:
-        raw = e["value"]
-        e["status"] = GECKO_VALUES.get(raw) or (f"value {raw}" if raw else "?")
-        if e["cond"]:
-            e["status"] += f"  [{'; '.join(e['cond'])}]"
-    return out
-
-
-def blink_flags(lines: list[str], term: str) -> list[dict]:
-    """Parse runtime_enabled_features.json5 feature entries."""
-    text = "\n".join(lines)
-    starts = []
-    offset = 0
-    for lno, line in enumerate(lines, 1):
-        if match := re.match(r'\s*name:\s*"([^"]+)"', line):
-            starts.append((offset, match.group(1), lno))
-        offset += len(line) + 1
-    out = []
-    for idx, (pos, name, lno) in enumerate(starts):
-        if term not in _norm(name):
-            continue
-        end = starts[idx + 1][0] if idx + 1 < len(starts) else len(text)
-        body = text[pos:end]
-        sm = re.search(r'\bstatus:\s*(?:"(\w*)"|\{([^}]*)\})', body)
-        if sm and sm.group(2) is not None:
-            pairs = re.findall(r'"(\w+)":\s*"(\w*)"', sm.group(2))
-            status = ", ".join(f"{k}: {BLINK_STATUS.get(v, v)}" for k, v in pairs)
-            value = "{" + ", ".join(f"{k}: {v}" for k, v in pairs) + "}"
-        else:
-            value = sm.group(1) if sm else ""
-            status = BLINK_STATUS.get(value, value)
-        trial = re.search(r'origin_trial_feature_name:\s*"([^"]+)"', body)
-        if trial:
-            status += f"  [origin trial {trial.group(1)}]"
-        out.append({"name": name, "line": lno, "value": value, "status": status})
-    return out
-
-
-def webkit_flags(lines: list[str], term: str) -> list[dict]:
-    """Parse UnifiedWebPreferences.yaml top-level entries."""
-    out: list[dict] = []
-    cur: dict | None = None
-    in_default = False
-    for i, line in enumerate(lines, 1):
-        top = re.match(r"^(\w+):\s*$", line)
-        if top:
-            cur = None
-            in_default = False
-            if term in _norm(top.group(1)):
-                cur = {
-                    "name": top.group(1),
-                    "line": i,
-                    "value": "",
-                    "type": "",
-                    "defaults": [],
-                }
-                out.append(cur)
-            continue
-        if cur is None:
-            continue
-        ty = re.match(r"^  type:\s*(\S+)", line)
-        if ty:
-            cur["type"] = ty.group(1)
-        st = re.match(r"^  status:\s*(\S+)", line)
-        if st:
-            cur["value"] = st.group(1)
-        if re.match(r"^  defaultValue:", line):
-            in_default = True
-            continue
-        if in_default:
-            if re.match(r"^  \S", line) or not line.strip():
-                in_default = False
-            else:
-                kv = re.match(r"^\s+(\S+):\s*(\S.*)$", line)
-                if kv:
-                    cur["defaults"].append(f"{kv.group(1)}: {kv.group(2)}")
-    for e in out:
-        v = e["value"]
-        if v.endswith("_feature_status"):
-            # Set per platform by the build (e.g. Webgpu_feature_status).
-            e["status"] = f"set per build ({v})"
-        else:
-            e["status"] = WEBKIT_STATUS.get(v, v or "?")
-        if e["defaults"]:
-            e["status"] += f"  [{', '.join(e['defaults'])}]"
-    return out
-
 
 def flag_engine(engine: str, term: str, limit: int) -> EngineResult:
     return run_engine(partial(_flag_rows, engine, term, limit), engine, limit, True)
@@ -862,53 +663,6 @@ def history_engine(engine: str, term: str) -> EngineResult:
 # IDL (compare --idl)
 # ---------------------------------------------------------------------------
 
-# `\S*\]` allows `] interface X` and `[Exposed=Window] interface X` on one line.
-# (Grimoire mishandles `(^|...)`, so keep the anchor outside the group.)
-IDL_DEF = r"^\s*(\S*\]\s*)?(partial\s+)?(callback\s+)?interface\s+(mixin\s+)?{name}\b"
-
-
-def _is_spec_copy(path: str) -> bool:
-    # Each engine vendors WPT's interfaces/*.idl, which is the spec's own IDL.
-    return "/interfaces/" in path and (
-        "wpt" in path
-        or "web-platform-tests" in path
-        or path.startswith("testing/web-platform/tests/")
-    )
-
-
-def idl_members(block: str) -> list[str]:
-    text = re.sub(r"//[^\n]*", "", block)
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
-    prev = None
-    while prev != text:  # strip [extended attributes], innermost first
-        prev = text
-        text = re.sub(r"\[[^\[\]]*\]", "", text)
-    if "{" not in text:
-        return []
-    body = text.split("{", 1)[1].rsplit("}", 1)[0]
-    out: list[str] = []
-    for stmt in body.split(";"):
-        st = " ".join(stmt.split())
-        if not st:
-            continue
-        if st.startswith("constructor"):
-            name = "constructor()"
-        elif (m := re.search(r"\battribute\b.*?(\w+)$", st)) or (
-            st.startswith("const ") and (m := re.search(r"(\w+)\s*=", st))
-        ):
-            name = m.group(1)
-        elif m := re.search(r"(\w+)\s*\(", st):
-            name = m.group(1) + "()"
-        elif m := re.match(
-            r"(async iterable|iterable|maplike|setlike|stringifier)", st
-        ):
-            name = m.group(1)
-        else:
-            continue
-        if name not in out:
-            out.append(name)
-    return out
-
 
 def _fetch_lines(engine: str, path: str) -> list[str]:
     if engine == "gecko":
@@ -916,16 +670,6 @@ def _fetch_lines(engine: str, path: str) -> list[str]:
     if engine == "webkit":
         return webkit.fetch_file_contents(path)
     return chromium.fetch_file_contents(path)
-
-
-def idl_block(lines: list[str], start: int) -> str:
-    """The interface block that starts at 1-based line `start`."""
-    out = []
-    for line in lines[start - 1 : start + 400]:
-        out.append(line)
-        if re.search(r"}\s*;", line):
-            break
-    return "\n".join(out)
 
 
 def idl_engine(engine: str, name: str, backend: Backend | None = None) -> EngineResult:
@@ -1026,60 +770,8 @@ def spec_members(results: list[EngineResult]) -> tuple[str, list[str]]:
 
 
 # ---------------------------------------------------------------------------
-# Spec links (compare --spec)
-# ---------------------------------------------------------------------------
-
-
-def _rx(text: str) -> str:
-    # Escape only what regex engines treat specially. re.escape also escapes
-    # characters like '#' and '-', which some backends reject.
-    return re.sub(r"([.^$*+?()\[\]{}|\\/])", r"\\\1", text)
-
-
-def spec_regex(url: str) -> str:
-    u = urllib.parse.urlsplit(url if "://" in url else "https://" + url)
-    if not u.netloc:
-        raise ValueError("--spec takes a spec URL, e.g. https://drafts.csswg.org/x/#y")
-    if u.fragment:
-        # Engines cite single-page and multipage URLs; match host + fragment.
-        return _rx(u.netloc) + r"\S*#" + _rx(u.fragment) + r"([^\w-]|$)"
-    return _rx(u.netloc + u.path.rstrip("/"))
-
-
-# ---------------------------------------------------------------------------
 # WPT expectations (compare --wpt)
 # ---------------------------------------------------------------------------
-
-WPT_ROOTS = {
-    "gecko": "testing/web-platform/tests/",
-    "blink": "third_party/blink/web_tests/external/wpt/",
-    "chromium": "third_party/blink/web_tests/external/wpt/",
-    "webkit": "LayoutTests/imported/w3c/web-platform-tests/",
-}
-NOT_PASS = re.compile(r"\b(FAIL|TIMEOUT|ERROR|CRASH|NOTRUN|PRECONDITION_FAILED)\b")
-
-
-def wpt_test_path(raw: str) -> str:
-    t = raw.strip()
-    if re.match(r"^(?:https?://)?wpt[.]fyi/results/", t):
-        t = urllib.parse.unquote(urllib.parse.urlsplit(t).path.split("/results/", 1)[1])
-    for root in (
-        *WPT_ROOTS.values(),
-        "external/wpt/",
-        "imported/w3c/web-platform-tests/",
-        "web-platform-tests/",
-    ):
-        if root in t:
-            t = t.split(root, 1)[1]
-            break
-    t = t.strip("/")
-    if not t or ".." in t.split("/"):
-        raise ValueError("--wpt takes a test path, e.g. css/css-grid/grid-001.html")
-    return t
-
-
-def _wpt_base(test: str) -> str:
-    return re.sub(r"\.(html|htm|xhtml|xht|svg|js)$", "", test)
 
 
 def wpt_gecko(test: str) -> EngineResult:
@@ -1124,12 +816,6 @@ def wpt_gecko(test: str) -> EngineResult:
         else "metadata file, but no failing expectations (prefs or conditions)"
     )
     return res
-
-
-def _count_baseline(lines: list[str]) -> tuple[int, int]:
-    fails = sum(1 for ln in lines if re.match(r"\[?(FAIL|TIMEOUT|NOTRUN)\b", ln))
-    passes = sum(1 for ln in lines if re.match(r"\[?PASS\b", ln))
-    return fails, passes
 
 
 def wpt_chromium(engine: str, test: str, limit: int) -> EngineResult:
@@ -1422,7 +1108,9 @@ def _execute(backend: Backend, request: Request) -> EngineResult:
         flags = run_engine(partial(_flag_rows, e, raw, limit, backend), e, limit, True)
         return cross_engine_diff.combine(idl, flags, limit)
     if mode == "perf":
-        return perf(backend, raw, limit, commit_search)
+        return run_engine(
+            partial(perf, backend, raw, limit, commit_search), e, limit, True
+        )
     if mode == "find":
         return backend.find(raw, limit, request.show_all)
     if mode == "flag":
@@ -1436,7 +1124,9 @@ def _execute(backend: Backend, request: Request) -> EngineResult:
     ):
         if mode == "news" and backend.user_path:
             return news_engine(backend, raw, request.since, limit)
-        raise ValueError(f"local --{mode} unavailable (use --news with an engine path)")
+        if mode in ("news", "history"):
+            raise ValueError("local Git history requires --news with an engine path")
+        raise ValueError(f"--{mode} requires an online source")
     if mode == "news":
         return run_engine(
             partial(news_engine, backend, raw, request.since, limit), e, limit, True
@@ -1488,21 +1178,8 @@ def cmd_compare(argv: list[str]) -> int:
     limit, show_all = opts.limit, opts.show_all
 
     try:
-        if mode in ("search", "defs"):
-            q = parse_query(raw)
-            if mode == "defs" and q.mode != "term":
-                raise ValueError("--defs takes a single symbol name")
-        elif mode == "spec":
-            q = Query(spec_regex(raw), "regex")
-        elif mode in ("idl", "diff") and not re.fullmatch(r"\w+", raw):
-            raise ValueError(
-                f"--{mode} takes an interface name, e.g. ResizeObserverEntry"
-            )
-        else:
-            q = Query(raw, mode)
+        q = validated_query(raw, mode)
         since = parse_since(opts.since)
-        if mode == "wpt":
-            wpt_test_path(raw)
     except ValueError as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
@@ -1520,23 +1197,48 @@ def cmd_compare(argv: list[str]) -> int:
         else:
             backends.append(RemoteBackend(e, paths[e], user_paths[e]))
 
+    request = Request(mode, raw, q, limit, show_all, since, opts.cache)
+    report = research(backends, request)
+    if opts.json:
+        write_json(report.as_dict())
+    else:
+        display_report(report, paths)
+    return 0 if report.ok else 1
+
+
+def validated_query(raw: str, mode: str) -> Query:
+    if mode in ("search", "defs"):
+        q = parse_query(raw)
+        if mode == "defs" and q.mode != "term":
+            raise ValueError("--defs takes a single symbol name")
+    elif mode == "spec":
+        q = Query(spec_regex(raw), "regex")
+    elif mode in ("idl", "diff") and not re.fullmatch(r"\w+", raw):
+        raise ValueError(f"--{mode} takes an interface name, e.g. ResizeObserverEntry")
+    else:
+        q = Query(raw, mode)
+    if mode == "wpt":
+        wpt_test_path(raw)
+    return q
+
+
+def research(backends: list[Backend], request: Request) -> Report:
+    mode, raw, limit = request.mode, request.raw, request.limit
+    engines = [b.engine for b in backends]
     if mode == "brief":
-        parts = brief(raw, backends, min(limit, 5), opts.cache)
+        parts = brief(raw, backends, min(limit, 5), request.cache)
         spec_path, spec = spec_members([p["idl"] for p in parts.values() if "idl" in p])
-        if opts.json:
-            write_json(brief_json(raw, parts, spec_path, spec))
-        else:
-            print_brief(raw, parts, spec_path, spec)
-        return (
-            0
-            if any(not r.error for parts_e in parts.values() for r in parts_e.values())
-            else 1
+        return Report(
+            request,
+            [r for sections in parts.values() for r in sections.values()],
+            spec_path,
+            spec,
+            parts,
         )
 
-    request = Request(mode, raw, q, limit, show_all, since, opts.cache)
     if mode == "interop":
         remote = [b.engine for b in backends if not isinstance(b, LocalBackend)]
-        online = interop(remote, raw, limit, Cache(opts.cache)) if remote else []
+        online = interop(remote, raw, limit, Cache(request.cache)) if remote else []
         by_engine = {r.engine: r for r in online}
         results = [
             by_engine.get(e, EngineResult(e, error="--interop needs online WPT runs"))
@@ -1558,29 +1260,65 @@ def cmd_compare(argv: list[str]) -> int:
             )
 
     spec_path, spec = spec_members(results) if mode in ("idl", "diff") else ("", [])
-    if opts.json:
-        payload = comparison_json(mode, raw, q, results, spec_path, spec)
-        if mode == "diff":
-            payload["diff"] = cross_engine_diff.matrix(results, spec_path, spec)
-            if spec_path:
-                payload["spec_idl"] = spec_path
-        write_json(payload)
-    elif mode == "diff":
-        print_compare(results, {})
-        cross_engine_diff.print_matrix(
-            cross_engine_diff.matrix(results, spec_path, spec)
+    return Report(request, results, spec_path, spec)
+
+
+def serve(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="cross-engine mcp", description="Read-only MCP server on stdio"
+    )
+    for engine in (*ENGINES, "chromium"):
+        parser.add_argument(f"--{engine}-root")
+    args = parser.parse_args(argv)
+    roots = {}
+    for e in (*ENGINES, "chromium"):
+        root = root_for(args, e)
+        if root:
+            try:
+                roots[e] = str(LocalBackend(e, root).base)
+            except BACKEND_ERRORS as exc:
+                parser.error(str(exc))
+    return cmd_mcp([], partial(tool_result, roots))
+
+
+def tool_result(roots: dict[str, str], name: str, args: dict) -> dict:
+    local = args["source"] == "local"
+
+    def backend(e: str) -> Backend:
+        path = DEFAULT_PATHS.get(e, "")
+        if local:
+            return LocalBackend(e, roots.get(e), path)
+        return RemoteBackend(e, path)
+
+    if name == "doctor":
+        return doctor_report([backend(e) for e in ENGINES], None)
+    if name == "read_file":
+        engine, path = args["engine"], args["path"]
+        source = backend(engine)
+        chromium.take_fallback_notes()
+        lines = source.read(path)
+        content = "\n".join(lines)
+        if len(content) > 1_000_000:
+            raise ValueError("file too large")
+        return dict(
+            schema_version=SCHEMA_VERSION,
+            engine=engine,
+            path=path,
+            source=args["source"],
+            content=content,
+            notes=chromium.take_fallback_notes(),
+            revision=source.revision if isinstance(source, LocalBackend) else None,
         )
-        if spec_path:
-            print(f"Spec IDL: {spec_path}")
-    elif mode == "flag":
-        print_flags(results, FLAG_FILES)
-    elif mode == "idl":
-        print_idl(results, spec_path, spec)
-    else:
-        print_compare(
-            results, paths if mode in ("search", "defs", "find", "spec") else {}
-        )
-    return 0 if any(not r.error for r in results) else 1
+    mode = args.get("mode", "search") if name == "compare" else name
+    raw = args["query"].strip()
+    query = validated_query(raw, mode)
+    if local and query.mode == "regex" and mode == "search":
+        raise ValueError("use a literal local search in MCP")
+    report = research(
+        [backend(e) for e in args.get("engines", ENGINES)],
+        Request(mode, raw, query, args.get("limit", 10), False),
+    )
+    return report.as_dict()
 
 
 def cmd_gecko(argv: list[str]) -> int:
@@ -1729,10 +1467,17 @@ Commands:
   compare --find <name>    Compare file and directory names across engines
   compare --flag <feature> Is it shipped, experimental or missing in each engine?
   compare --idl <Iface>    IDL members per engine, against the spec
+  compare --perf <name>     Performance evidence and implementation references
+  compare --interop <path>  Observed WPT results across browsers
+  compare --owners <name>   Ownership or component evidence
+  compare --diff <name>     IDL differences and related flags
+  compare --timeline <name> Commit evidence and published support
+  compare --bugs <term>     Public bugs and issue references
   compare --wpt <test>     Each engine's expectations for a WPT test
   compare --news <term>    Recent commits per engine (--since 2w)
   compare --brief <name>   One page: flags, files, definitions, IDL
   doctor [--verbose|--json]  Check backend health, timing and fallback use
+  mcp                      Read-only agent tools over stdio
   cache status|clear       Inspect or clear cached public data
   version                  Print the version
 
@@ -1848,6 +1593,8 @@ def main(argv: list[str]) -> int:
     if cmd in ("version", "--version"):
         sys.stdout.write(VERSION + "\n")
         return 0
+    if cmd == "mcp":
+        return serve(rest)
     if cmd == "cache":
         return cmd_cache(rest)
     if cmd == "compare":
@@ -1864,7 +1611,11 @@ def main(argv: list[str]) -> int:
         except BACKEND_ERRORS as exc:
             sys.stderr.write(f"Error: {exc}\n")
             return 1
-    if cmd in (*ENGINES, "chromium") and "cat" in rest:
+    if (
+        cmd in (*ENGINES, "chromium")
+        and rest
+        and rest[0] in ("cat", "--cache", "--no-cache")
+    ):
         use_cache = ("--cache" in rest or enabled()) and "--no-cache" not in rest
         rest = [a for a in rest if a not in ("--cache", "--no-cache")]
         if rest and rest[0] == "cat":

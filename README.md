@@ -1,6 +1,8 @@
 # cross-engine
 
-Pick a web platform topic and see how Gecko, Blink and WebKit each handle it: their code, feature flags, IDL, WPT expectations and recent commits, side by side.
+Compare Gecko, Blink and WebKit implementations, performance tests, IDL and
+observed WPT results. Research a feature from the CLI or an MCP client, using
+public sources or your local checkouts.
 
 ```
 $ cross-engine compare --idl ResizeObserverEntry
@@ -16,7 +18,7 @@ $ cross-engine compare --wpt css/css-anchor-position/anchor-animation-dynamic-de
 == gecko  1 test/subtest(s) expected not to pass
 testing/web-platform/meta/.../anchor-animation-dynamic-default.html.ini:3: Animation with anchor() responds to position-anchor change: expected: FAIL
 
-== blink  no expectations or failure baseline: passes
+== blink  no matching expectations or failure baseline found
 
 == webkit  baseline: 0 failing, 1 passing subtests
 ```
@@ -58,7 +60,9 @@ cross-engine gecko <args>            # search, find, cat, ls, define, ...
 cross-engine chromium <args>         # search, find, cat, ls, log, repos
 cross-engine blink <args>            # like chromium, scoped to third_party/blink
 cross-engine webkit <args>           # search, sym, find, cat, ls, define, ...
-cross-engine doctor                  # check that each backend is reachable
+cross-engine doctor --verbose        # backend health, timing and fallback use
+cross-engine cache status            # inspect the optional disk cache
+cross-engine mcp                     # serve read-only tools over stdio
 ```
 
 Use `compare` to see the engines side by side, then the per-engine commands to dig into one.
@@ -76,6 +80,12 @@ Use `compare` to see the engines side by side, then the per-engine commands to d
 | `--wpt` | Each engine's expectations for a WPT test | `compare --wpt resize-observer/observe-001.html` |
 | `--news` | Recent commits mentioning a term, or in a directory | `compare --news scrollend --since 3m` |
 | `--history` | First and latest commits mentioning a term | `compare --history scrollend` |
+| `--perf` | [Performance evidence](#performance-research) | `compare --perf IntersectionObserver` |
+| `--interop` | [Observed WPT outcomes](#observed-interoperability) | `compare --interop css/css-anchor-position` |
+| `--diff` | [Interface and flag differences](#idl-differences-and-ownership) | `compare --diff ResizeObserver` |
+| `--owners` | [Reviewers and components](#idl-differences-and-ownership) | `compare --owners WebGPU` |
+| `--timeline` | [Published support and commit evidence](#feature-history-and-public-issues) | `compare --timeline ResizeObserver` |
+| `--bugs` | [Issues and commit references](#feature-history-and-public-issues) | `compare --bugs WebGPU --since 3m` |
 | `--brief` | One Markdown page: flags, files, definitions, IDL | `compare --brief ResizeObserverEntry` |
 
 Common flags:
@@ -84,6 +94,8 @@ Common flags:
 - `-L` takes a positive integer per engine (default 10).
 - `--<engine>-path` limits one engine to a directory.
 - `--json` for agents (see below).
+- `--local` for [offline checkouts](#local-checkouts).
+- `--cache` for [repeated public queries](#opt-in-disk-cache).
 
 Engines run in parallel. If one fails, the others still print, and the failure is shown in that engine's header.
 
@@ -205,10 +217,6 @@ A working mirror counts as available.
 
 Run `cross-engine chromium -h` or `cross-engine webkit -h` for the rest.
 
-## License
-
-MIT. `chromium.py` is based on [jclay/chromium-search](https://github.com/jclay/chromium-search) (MIT, Joel Clay). See LICENSE.
-
 ## Local checkouts
 
 Set `CROSS_ENGINE_GECKO_ROOT`, `CROSS_ENGINE_CHROMIUM_ROOT` (also used for
@@ -301,3 +309,47 @@ rules are missing.
   issue title from a commit. Both modes use public services and require
   online access. GitHub's unauthenticated commit search quota is shared
   across modes, including two searches per engine for timelines.
+
+## Read-only MCP server
+
+Install the CLI and add this server to a client that supports stdio MCP.
+Replace the example path with a trusted source checkout or omit the two root
+arguments for public-only use with no root environment variables.
+
+```json
+{
+  "mcpServers": {
+    "cross-engine": {
+      "command": "cross-engine",
+      "args": ["mcp", "--gecko-root", "/path/to/firefox"]
+    }
+  }
+}
+```
+
+The server speaks protocol 2025-06-18 and exposes `compare`, `search`,
+`read_file`, `perf`, `interop`, `timeline`, `owners`, `bugs` and `doctor`.
+Every call requires `source` set to `local` or `remote`. For example, call
+`compare` with the following arguments.
+
+```json
+{"source":"local","engines":["gecko"],"mode":"diff","query":"ResizeObserver","limit":5}
+```
+
+Client requests cannot configure roots or endpoints. Only expose checkouts
+whose contents you trust the client to read, including uncommitted files.
+Restart the server to change roots. Local MCP code search accepts literal
+terms or quoted phrases. The CLI also supports local regular expressions.
+Remote calls send queries to public providers. Doctor, timelines, public
+issues and observed WPT results need remote access. The server limits requests
+to 64 KiB, results to 50 per engine and file reads to one million characters.
+It writes protocol messages to stdout and diagnostics to stderr.
+
+If the client cannot start the server, verify `cross-engine version` in its
+environment or use the absolute executable path. If an engine is unavailable,
+run `cross-engine doctor --verbose` and check the report's errors and notes.
+For a stale result, retry with `--no-cache` and check the index timestamp.
+
+## License
+
+MIT. `chromium.py` is based on [jclay/chromium-search](https://github.com/jclay/chromium-search) (MIT, Joel Clay). See LICENSE.

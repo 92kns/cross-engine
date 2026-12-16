@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cross-engine"
-version = "0.2.0"
+version = "0.3.0"
 description = "Compare how Gecko, Blink and WebKit implement things, side by side"
 readme = "README.md"
 license = "MIT"
@@ -16,7 +16,24 @@ dependencies = []
 cross-engine = "cross_engine:run"
 
 [tool.setuptools]
-py-modules = ["cross_engine", "cross_engine_common", "cross_engine_core", "cross_engine_cache", "cross_engine_local", "cross_engine_perf", "cross_engine_history", "cross_engine_interop", "cross_engine_diff", "cross_engine_owners", "cross_engine_output", "cross_engine_doctor", "chromium", "webkit"]
+py-modules = [
+    "chromium",
+    "cross_engine",
+    "cross_engine_cache",
+    "cross_engine_common",
+    "cross_engine_core",
+    "cross_engine_diff",
+    "cross_engine_doctor",
+    "cross_engine_history",
+    "cross_engine_interop",
+    "cross_engine_local",
+    "cross_engine_mcp",
+    "cross_engine_output",
+    "cross_engine_owners",
+    "cross_engine_parsers",
+    "cross_engine_perf",
+    "webkit",
+]
 
 [tool.ruff]
 target-version = "py313"

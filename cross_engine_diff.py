@@ -8,6 +8,7 @@ def combine(idl: EngineResult, flags: EngineResult, limit: int) -> EngineResult:
     result.data = dict(idl.data)
     if not idl.rows or idl.error:
         result.data["partial"] = True
+    result.data["idl_incomplete"] = bool(result.data.get("partial"))
     result.data["flags"] = [
         {"name": r.text, "status": r.extra["status"]} for r in flags.rows
     ]
@@ -16,6 +17,7 @@ def combine(idl: EngineResult, flags: EngineResult, limit: int) -> EngineResult:
             result.notes.append(f"{label} unavailable: {part.error}")
             result.data["partial"] = True
         result.notes.extend(part.notes)
+    result.notes = list(dict.fromkeys(result.notes))
     if idl.error and flags.error:
         result.error = f"{idl.error}, {flags.error}"
     result.rows = (idl.rows + flags.rows)[:limit]
@@ -29,7 +31,11 @@ def combine(idl: EngineResult, flags: EngineResult, limit: int) -> EngineResult:
 
 def matrix(results: list[EngineResult], spec_path: str, spec: list[str]) -> dict:
     columns = {res.engine: res.data.get("members", []) for res in results}
-    incomplete = {res.engine for res in results if res.error or res.data.get("partial")}
+    incomplete = {
+        res.engine
+        for res in results
+        if res.error or res.data.get("idl_incomplete", res.data.get("partial"))
+    }
     if spec_path:
         columns = {"spec": spec, **columns}
     names = sorted({member for members in columns.values() for member in members})

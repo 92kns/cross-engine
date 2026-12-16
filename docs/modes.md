@@ -81,3 +81,16 @@ Never execute checkout build scripts to derive ownership.
 keys/names and joins supported versions to release dates. It reports matched
 commit evidence independently. --bugs uses Bugzilla REST for Gecko/WebKit and
 extracts crbug links and Chromium issue trailers from public GitHub commits.
+
+## CLI and MCP integration
+
+The CLI and MCP use the same validated query and research functions.
+Report.as_dict supplies the public JSON representation to both. The MCP adapter
+validates explicit tool arguments and passes data directly to services. Keep
+stdout reserved for JSON-RPC. Never parse tool arguments as command lines.
+Root overrides belong to server startup. See the [roadmap](roadmap.md).
+
+Cache public remote comparisons by request, endpoint, engine and configuration.
+Authenticated and custom source clients bypass result caching. Cat uses a
+context-local cache switch. Interop and feature history cache validated public
+provider payloads, independent of current row limits.
