@@ -230,3 +230,13 @@ Search uses ripgrep when available, with a Python fallback. Local definitions
 are approximate. Local comparison also supports flag, IDL, spec links, brief
 and path-scoped news (requires Git). Remote history, WPT expectations and
 `--ref` are unavailable offline. Local URLs name the engine and relative path.
+
+## Performance research
+
+`cross-engine compare --perf IntersectionObserver -L 8` ranks benchmark,
+instrumentation, implementation and performance-related commit evidence. Each
+engine shares its limit across categories. JSON rows include `category` and
+`reason`. Use `--local` for working trees, or an engine path to restrict the
+search. Performance test directories are searched even when ordinary compare
+would hide them. The counts describe returned evidence only. Commit subjects
+and source matches cannot establish a measured regression.

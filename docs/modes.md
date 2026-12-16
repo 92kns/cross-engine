@@ -62,3 +62,8 @@ LocalBackend resolves paths under a configured root. The local branch of
 execute_mode must never call a remote client, including nested brief or spec
 lookups. Only unconfigured engines can opt into remote dispatch with
 --local --allow-remote. Local IDL stores parsed spec members directly.
+
+--perf searches normalized feature names in the requested scope and known
+benchmark directories. It classifies same-line instrumentation, ranks source
+references and interleaves categories. Local or path-scoped history checks
+100 recent commits. Online feature history checks 30 matching commit subjects.

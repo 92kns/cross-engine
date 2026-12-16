@@ -32,7 +32,7 @@ Do not push or publish.
   working changes, skip VCS metadata, build artifacts and binaries. Constrain
   paths and symlinks to the checkout. Report local provenance and revision when
   available. Reject unsupported revisions.
-- [ ] **3. Performance evidence (High).** compare --perf IntersectionObserver
+- [x] **3. Performance evidence (High).** compare --perf IntersectionObserver
   returns ranked benchmarks (Talos, Raptor, Gecko performance, Blink perf,
   Chromium perf tooling and WebKit PerformanceTests), instrumentation (markers,
   tracing, telemetry, histograms and timing), implementation entry points and
@@ -100,3 +100,4 @@ applicable.
 
 M1 passed 36 offline tests, wheel smoke test and nine live probes (Blink via mirror). Next is local checkout support.
 M2 checked local Firefox IntersectionObserver and isolated checkout tests. Next is performance research.
+M3 passed ranking fixtures and live IntersectionObserver searches across all three engines. Next is caching.

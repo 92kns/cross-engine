@@ -207,6 +207,8 @@ def print_compare(results: list[EngineResult], paths: dict[str, str]) -> None:
                 paint("   start here: ", "dim") + ", ".join(res.start) + "\n"
             )
         for r in res.rows:
+            if r.extra and "category" in r.extra:
+                sys.stdout.write(f"[{r.extra['category']}] ")
             if r.kind in ("commit", "first", "latest"):
                 tag = f"{r.kind:<7}" if r.kind != "commit" else ""
                 sha = paint(r.extra["sha"][:10], "green")

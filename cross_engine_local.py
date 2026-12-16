@@ -5,7 +5,7 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
 from urllib.parse import quote
@@ -159,7 +159,7 @@ class LocalBackend:
             and (entry.is_file() or entry.is_dir())
         )
 
-    def files(self, literal: str = "", case: bool = False):
+    def files(self, literal: str = "", case: bool = False, regex: bool = False):
         base = self.resolve(self.path)
         if not base.is_dir():
             raise ValueError(f"no local directory: {self.path}")
@@ -179,7 +179,15 @@ class LocalBackend:
             for name in (*SKIP, "obj-*", ".env*"):
                 args.extend(["-g", f"!{name}"])
             if literal:
-                args.extend(["-l", "-F", "-s" if case else "-i", "-e", literal])
+                args.extend(
+                    [
+                        "-l",
+                        *([] if regex else ["-F"]),
+                        "-s" if case else "-i",
+                        "-e",
+                        literal,
+                    ]
+                )
             else:
                 args.append("--files")
             result = subprocess.run(
@@ -223,7 +231,13 @@ class LocalBackend:
             raise ValueError(f"invalid regex: {exc}") from exc
         if defs:
             res.notes.append("local definitions are pattern matches")
-        for path in self.files(q.text if q.mode != "regex" else "", q.case or defs):
+        # Accelerate the portable regex subset used for normalized feature names.
+        portable = q.mode == "regex" and bool(
+            re.fullmatch(r"[a-zA-Z0-9]+(?:\[-_\]\?[a-zA-Z0-9]+)*", q.text)
+        )
+        for path in self.files(
+            q.text if q.mode != "regex" or portable else "", q.case or defs, portable
+        ):
             if not path.endswith(suffix) or (not show_all and is_vendored(path)):
                 continue
             try:
@@ -246,6 +260,9 @@ class LocalBackend:
                     if len(res.rows) >= limit:
                         return res
         return res
+
+    def scoped(self, path: str):
+        return replace(self, path=path)
 
     def search(
         self, q: Query, limit: int, defs: bool = False, show_all: bool = True

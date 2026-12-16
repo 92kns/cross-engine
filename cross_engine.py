@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from functools import partial
 from pathlib import Path
@@ -63,6 +63,7 @@ from cross_engine_output import (
     print_idl,
     write_json,
 )
+from cross_engine_perf import perf
 
 VERSION = "cross-engine/0.2"
 SEARCHFOX = os.environ.get("CROSS_ENGINE_SEARCHFOX", "https://searchfox.org")
@@ -1252,7 +1253,18 @@ def parse_engines(spec: str) -> list[str]:
     return out
 
 
-MODES = ("defs", "find", "flag", "news", "history", "idl", "spec", "wpt", "brief")
+MODES = (
+    "perf",
+    "defs",
+    "find",
+    "flag",
+    "news",
+    "history",
+    "idl",
+    "spec",
+    "wpt",
+    "brief",
+)
 
 
 @dataclass(frozen=True)
@@ -1261,6 +1273,9 @@ class RemoteBackend:
     path: str = ""
     user_path: str | None = None
     capabilities = frozenset({"search", "find", "read", "list_dir", "history", "defs"})
+
+    def scoped(self, path: str):
+        return replace(self, path=path)
 
     def search(
         self, q: Query, limit: int, defs: bool = False, show_all: bool = True
@@ -1310,6 +1325,8 @@ def _execute(backend: Backend, request: Request) -> EngineResult:
     e = backend.engine
     if mode in ("search", "defs", "spec"):
         return backend.search(request.query, limit, mode == "defs", request.show_all)
+    if mode == "perf":
+        return perf(backend, raw, limit, commit_search)
     if mode == "find":
         return backend.find(raw, limit, request.show_all)
     if mode == "flag":
@@ -1622,6 +1639,7 @@ Modes:
   --find <name>            File and directory names. A good first step for
                            "how does X work" questions.
   --defs <symbol>          Definitions of a symbol only
+  --perf <feature>         Benchmarks, instrumentation, source and commit evidence
   --flag <feature>         Feature-flag status: on, experimental, or no flag?
                            Matches flag names containing the term, ignoring
                            case and punctuation. Real on/off switches first.
