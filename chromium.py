@@ -22,6 +22,8 @@ from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 
+import webkit
+
 # ---------------------------------------------------------------------------
 # Types
 # ---------------------------------------------------------------------------
@@ -171,6 +173,10 @@ def extract_json(response_text: str) -> Any:
     return json.loads(m.group(0))
 
 
+class GrimoireAuthError(RuntimeError):
+    """source.chromium.org rejected the request as unauthenticated (401)."""
+
+
 # CR_SEARCH_DEBUG=1 prints raw batch responses to stderr (the real HTTP status
 # of a failed call is inside the envelope, not on the outer response).
 DEBUG = bool(os.environ.get("CR_SEARCH_DEBUG"))
@@ -208,8 +214,10 @@ def _send_batch(
         err = raw.get("error") if isinstance(raw, dict) else None
         if not err:
             return raw
-        if err.get("code") != 401 or attempt == 3:
+        if err.get("code") != 401:
             raise RuntimeError(err.get("message", "API error"))
+        if attempt == 3:
+            raise GrimoireAuthError(err.get("message", "API error"))
         time.sleep(0.3 * (attempt + 1))
     raise AssertionError("unreachable")
 
@@ -240,6 +248,14 @@ def batch_get(path_and_query: str, timeout: float = 15.0) -> dict[str, Any]:
 
 
 def fetch_history(path: str, ref: str, limit: int) -> list[dict[str, Any]]:
+    return _with_fallback(
+        lambda: _grimoire_history(path, ref, limit),
+        lambda: mirror_history(path, ref, limit),
+        "history from the GitHub mirror (api.github.com chromium/chromium)",
+    )
+
+
+def _grimoire_history(path: str, ref: str, limit: int) -> list[dict[str, Any]]:
     query = urllib.parse.urlencode(
         {
             "logForPath": "true",
@@ -336,6 +352,20 @@ def fetch_suggest(
     payload: dict[str, Any],
     timeout: float,
 ) -> list[str]:
+    return _with_fallback(
+        lambda: _grimoire_suggest(api_key, payload, timeout),
+        lambda: mirror_find(
+            payload["queryString"], payload["suggestOptions"]["maxSuggestions"]
+        ),
+        "file names via Sourcegraph's github.com/chromium/chromium mirror",
+    )
+
+
+def _grimoire_suggest(
+    api_key: str,
+    payload: dict[str, Any],
+    timeout: float,
+) -> list[str]:
     raw = _send_batch(
         lambda b: build_request(b, api_key, payload, path="/v1/contents/suggest"),
         timeout,
@@ -358,6 +388,21 @@ def fetch_file_contents(
     api_key: str | None = None,
     timeout: float = 15.0,
 ) -> list[str]:
+    return _with_fallback(
+        lambda: _grimoire_file(path, ref, api_key, timeout),
+        lambda: mirror_file(path, ref),
+        "file from raw.githubusercontent.com/chromium/chromium",
+    )
+
+
+def _http_error(exc: urllib.error.HTTPError) -> RuntimeError:
+    msg = f"Request failed ({exc.code} {exc.reason})"
+    return GrimoireAuthError(msg) if exc.code in (401, 403) else RuntimeError(msg)
+
+
+def _grimoire_file(
+    path: str, ref: str, api_key: str | None, timeout: float
+) -> list[str]:
     key = api_key or os.environ.get("CR_SEARCH_API_KEY", DEFAULT_API_KEY)
     body: list[Any] = [
         [build_source_root(ref), path],
@@ -375,7 +420,7 @@ def fetch_file_contents(
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise RuntimeError(f"File not found: {path} at {ref}") from exc
-        raise RuntimeError(f"Request failed ({exc.code} {exc.reason})") from exc
+        raise _http_error(exc) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Network error: {exc.reason}") from exc
     try:
@@ -394,6 +439,14 @@ def fetch_directory(
     path: str, ref: str = "refs/heads/main", timeout: float = 15.0
 ) -> list[tuple[str, str]]:
     """Return (name, type) for each immediate child of a directory."""
+    return _with_fallback(
+        lambda: _grimoire_directory(path, ref, timeout),
+        lambda: mirror_directory(path, ref),
+        "listing from Gitiles (chromium.googlesource.com)",
+    )
+
+
+def _grimoire_directory(path: str, ref: str, timeout: float) -> list[tuple[str, str]]:
     key = os.environ.get("CR_SEARCH_API_KEY", DEFAULT_API_KEY)
     path = path.strip("/")
     try:
@@ -401,7 +454,7 @@ def fetch_directory(
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             raise RuntimeError(f"Directory not found: {path or '/'} at {ref}") from exc
-        raise RuntimeError(f"Request failed ({exc.code} {exc.reason})") from exc
+        raise _http_error(exc) from exc
     try:
         entries = response[0][0][0][0]
     except (IndexError, TypeError) as exc:
@@ -471,6 +524,9 @@ def search_all(
     key = api_key or os.environ.get("CR_SEARCH_API_KEY", DEFAULT_API_KEY)
     page_token = ""
     match_count = 0
+    if _use_mirror():
+        yield _mirror_search_noted(query, limit, context_lines)
+        return
 
     while match_count < limit:
         payload = build_payload(
@@ -479,7 +535,14 @@ def search_all(
             page_token=page_token,
             context_lines=context_lines,
         )
-        result = fetch_search(key, payload, timeout)
+        try:
+            result = fetch_search(key, payload, timeout)
+        except GrimoireAuthError as exc:
+            if match_count or not _can_fall_back():
+                raise
+            _mark_down(exc)
+            yield _mirror_search_noted(query, limit, context_lines)
+            return
         yield result
 
         for f in result.files:
@@ -491,6 +554,296 @@ def search_all(
         if not result.next_page_token or not result.files:
             break
         page_token = result.next_page_token
+
+
+# ---------------------------------------------------------------------------
+# GitHub-mirror fallback (when source.chromium.org answers 401)
+# ---------------------------------------------------------------------------
+#
+# CR_SEARCH_FALLBACK=auto (default) tries Grimoire and switches to the mirror
+# for the rest of the process after a 401; "always" skips Grimoire; "off"
+# never falls back. Only the default chromium/src repo has a mirror.
+
+FALLBACK = os.environ.get("CR_SEARCH_FALLBACK", "auto")
+MIRROR_GITHUB = "chromium/chromium"
+MIRROR_SG_REPO = "github.com/chromium/chromium"
+GITILES = "https://chromium.googlesource.com/chromium/src"
+MIRROR_SEARCH_NOTE = (
+    "search via Sourcegraph's github.com/chromium/chromium mirror "
+    "(regex only: symbol:/usage:/class:/function: are approximated)"
+)
+_down_reason = ""
+_notes = threading.local()
+
+
+def _can_fall_back() -> bool:
+    return FALLBACK != "off" and PROJECT == "chromium" and REPO == "chromium/src"
+
+
+def _use_mirror() -> bool:
+    return _can_fall_back() and (FALLBACK == "always" or bool(_down_reason))
+
+
+def _mark_down(exc: Exception) -> None:
+    global _down_reason
+    _down_reason = str(exc) or "401"
+
+
+def _note(what: str) -> None:
+    why = "CR_SEARCH_FALLBACK=always" if FALLBACK == "always" else "401"
+    msg = f"source.chromium.org: {why}; {what}"
+    notes = _notes.__dict__.setdefault("items", [])
+    if msg not in notes:
+        notes.append(msg)
+
+
+def take_fallback_notes() -> list[str]:
+    """Fallback notes recorded by this thread since the last call."""
+    return _notes.__dict__.pop("items", [])
+
+
+def _with_fallback(grimoire: Callable[[], Any], mirror: Callable[[], Any], what: str):
+    if not _use_mirror():
+        try:
+            return grimoire()
+        except GrimoireAuthError as exc:
+            if not _can_fall_back():
+                raise
+            _mark_down(exc)
+    _note(what)
+    try:
+        return mirror()
+    except (RuntimeError, OSError, ValueError) as exc:
+        if _down_reason and "not found" not in str(exc).lower():
+            raise RuntimeError(
+                f"source.chromium.org returned 401 and the fallback failed: {exc}"
+            ) from exc
+        raise
+
+
+def _mirror_search_noted(query: str, limit: int, context_lines: int) -> SearchResult:
+    _note(MIRROR_SEARCH_NOTE)
+    return mirror_search(query, limit, context_lines)
+
+
+_TOKEN = re.compile(r'(-?[a-z]+):("[^"]*"|\S+)|"([^"]*)"|(\S+)')
+_DEF_KEYWORDS = r"(class|struct|union|enum|interface|dictionary|namespace|callback)"
+
+
+def _definition_regex(name: str) -> str:
+    n = re.escape(name)
+    leaf = re.escape(name.rsplit("::", 1)[-1])
+    return (
+        rf"(\b{_DEF_KEYWORDS}\s+(\w+\s+)?{n}\b[^;]*$|^#define\s+{n}\b"
+        rf"|^[^\s#/][^;]*\b{n}\s*\([^;]*$|\b{n}::{leaf}\s*\()"
+    )
+
+
+def translate_query(query: str) -> tuple[str, bool]:
+    """Grimoire query -> (Sourcegraph regexp query, case-sensitive forced)."""
+    parts: list[str] = []
+    force_case = False
+    for m in _TOKEN.finditer(query):
+        field_, value, quoted, bare = m.groups()
+        if field_:
+            value = value.strip('"')
+            if field_ == "symbol":
+                parts.append(_definition_regex(value))
+                force_case = True
+            elif field_ == "usage":
+                parts.append(rf"\b{re.escape(value)}\b")
+                force_case = True
+            elif field_ == "class":
+                parts.append(rf"\b(class|struct)\s+(\w+\s+)?{re.escape(value)}\b")
+                force_case = True
+            elif field_ == "function":
+                parts.append(_definition_regex(value))
+                force_case = True
+            elif field_ in ("pcre", "content"):
+                parts.append(value)
+            else:
+                parts.append(f"{field_}:{value}")
+        elif quoted is not None:
+            parts.append(re.escape(quoted).replace("\\ ", " "))
+        elif bare in ("OR", "AND", "NOT", "(", ")"):
+            parts.append(bare.lower())
+        else:
+            parts.append(bare)
+    return " ".join(parts), force_case
+
+
+def _sg_query(query: str, extra: str, count: int) -> str:
+    body, force_case = translate_query(query)
+    parts = [f"repo:^{re.escape(MIRROR_SG_REPO)}$", extra]
+    if PATH_PREFIX:
+        parts.append(f"file:^{re.escape(PATH_PREFIX)}")
+    if force_case and "case:" not in body:
+        parts.append("case:yes")
+    parts += [body, f"count:{count}"]
+    return " ".join(p for p in parts if p)
+
+
+def _sg_stream(query: str, display: int, context_lines: int) -> webkit.StreamResult:
+    """Sourcegraph search, retried once: unindexed chromium searches sometimes
+    time out cold and succeed in ~10s on the next try."""
+    res = webkit.stream_search(
+        query, display=display, context_lines=context_lines, repo=MIRROR_SG_REPO
+    )
+    if not res.matches and any("timed out" in a.lower() for a in res.alerts):
+        res = webkit.stream_search(
+            query, display=display, context_lines=context_lines, repo=MIRROR_SG_REPO
+        )
+    return res
+
+
+def mirror_search(query: str, limit: int, context_lines: int) -> SearchResult:
+    """One page of results from Sourcegraph, shaped like a Grimoire page."""
+    n = max(limit * 3, 30)
+    res = _sg_stream(_sg_query(query, "patterntype:regexp", n), n, context_lines)
+    for alert in res.alerts:
+        _note(alert)
+    files = []
+    for m in res.matches:
+        if m.get("type") != "content":
+            continue
+        wf = webkit.parse_content(m)
+        files.append(
+            FileResult(
+                path=wf.path,
+                snippets=[
+                    Snippet(
+                        lines=[
+                            SnippetLine(
+                                line_text=ln.line_text,
+                                line_number=ln.line_number,
+                                ranges=[MatchRange(r.start, r.end) for r in ln.ranges],
+                            )
+                            for ln in sn.lines
+                        ]
+                    )
+                    for sn in wf.snippets
+                ],
+            )
+        )
+    return SearchResult(files=files, estimated_result_count=str(res.match_count))
+
+
+def mirror_find(query: str, limit: int) -> list[str]:
+    """File paths matching a suggest-style query (filters plus a name)."""
+    filters, names = [], []
+    for tok in query.split():
+        (filters if re.match(r"-?[a-z]+:", tok) else names).append(tok)
+    name = " ".join(names)
+    pattern = re.escape(name) if name else ""
+    q = _sg_query(" ".join([*filters, pattern]), "type:path patterntype:regexp", 200)
+    res = _sg_stream(q, 200, 0)
+    for alert in res.alerts:
+        _note(alert)
+    paths = [m["path"] for m in res.matches if m.get("type") == "path"]
+    low = name.lower()
+
+    def rank(p: str) -> tuple[int, int]:
+        base = p.rsplit("/", 1)[-1].lower()
+        return (0 if base.startswith(low) else 1 if low in base else 2, len(p))
+
+    return sorted(dict.fromkeys(paths), key=rank)[:limit]
+
+
+def _short_ref(ref: str) -> str:
+    return ref.removeprefix("refs/heads/").removeprefix("refs/tags/") or "main"
+
+
+def mirror_file(path: str, ref: str) -> list[str]:
+    path = webkit._safe_path(path)
+    data = webkit._github_raw(path, webkit._safe_ref(ref or "main"), MIRROR_GITHUB)
+    if data is None:
+        raise RuntimeError("could not reach raw.githubusercontent.com")
+    return webkit.decode_text(data, path)
+
+
+GITILES_TYPES = {"blob": "file", "tree": "dir", "commit": "submodule"}
+
+
+def mirror_directory(path: str, ref: str) -> list[tuple[str, str]]:
+    path = path.strip("/")
+    if path:
+        path = webkit._safe_path(path)
+    ref = webkit._safe_ref(ref or "refs/heads/main")
+    url = (
+        f"{GITILES}/+/{urllib.parse.quote(ref, safe='/')}/"
+        f"{urllib.parse.quote(path)}{'/' if path else ''}?format=JSON"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": webkit.USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            text = resp.read().decode()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise RuntimeError(f"Directory not found: {path or '/'} at {ref}") from exc
+        raise RuntimeError(f"Gitiles returned {exc.code} {exc.reason}") from exc
+    data = json.loads(text.removeprefix(")]}'"))
+    if "entries" not in data:
+        raise RuntimeError(f"Not a directory: {path} (use cat)")
+    out = []
+    for e in data["entries"]:
+        kind = GITILES_TYPES.get(e.get("type", ""), "other")
+        if e.get("mode") == 0o120000:
+            kind = "symlink"
+        out.append((e["name"], kind))
+    return out
+
+
+_TRAILER = re.compile(r"^(Cr-Commit-Position|Reviewed-on):\s*(.+)$", re.M)
+
+
+def mirror_history(path: str, ref: str, limit: int) -> list[dict[str, Any]]:
+    """GitHub commits for a path, shaped like Grimoire history entries."""
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "cross-engine"}
+    # Optional: a token raises the limit from 60 to 5000 requests an hour.
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    first = min(max(limit, 1), 100)
+    # GitHub 500s when walking chromium's history for a quiet path takes too
+    # long; smaller pages finish in time.
+    sizes = [first] + [n for n in (30, 10) if n < first]
+    for i, size in enumerate(sizes):
+        params = {"sha": _short_ref(ref), "per_page": str(size)}
+        if path.strip("/"):
+            params["path"] = path.strip("/")
+        url = (
+            f"https://api.github.com/repos/{MIRROR_GITHUB}/commits?"
+            f"{urllib.parse.urlencode(params)}"
+        )
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                items = json.load(resp)
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code >= 500 and i < len(sizes) - 1:
+                continue
+            if exc.code in (403, 429):
+                raise RuntimeError(
+                    "GitHub API rate limit hit (60 an hour without GITHUB_TOKEN)"
+                ) from exc
+            if exc.code in (404, 422):
+                raise RuntimeError(f"No history for {path} at {ref}") from exc
+            raise RuntimeError(f"GitHub returned {exc.code} {exc.reason}") from exc
+    out = []
+    for it in items:
+        c = it["commit"]
+        msg = c.get("message", "")
+        out.append(
+            {
+                "commitId": it["sha"],
+                "commitTime": c["committer"]["date"],
+                "author": {"name": c["author"]["name"]},
+                "commitMessage": msg,
+                "metadata": dict(_TRAILER.findall(msg)),
+            }
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1099,6 +1452,15 @@ Examples:
 
 
 def main(argv: list[str]) -> None:
+    take_fallback_notes()
+    try:
+        _main(argv)
+    finally:
+        for note in take_fallback_notes():
+            sys.stderr.write(style(f"note: {note}", "dim") + "\n")
+
+
+def _main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog="cross-engine chromium",
         description="Search Chromium source code",

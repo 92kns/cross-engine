@@ -484,12 +484,19 @@ def webkit_rows(q: Query, path: str, fetch: int, defs: bool) -> EngineResult:
 
 def run_engine(job, engine: str, limit: int, show_all: bool) -> EngineResult:
     """Run one engine's job, turn failures into an error, and trim the rows."""
+    chromium.take_fallback_notes()  # drop leftovers from this pool thread
     try:
         res = job()
     except TimeoutError:
         return EngineResult(engine, error="timed out")
     except (RuntimeError, ValueError, OSError, urllib.error.URLError) as exc:
         return EngineResult(engine, error=str(exc))
+    fallback = chromium.take_fallback_notes()
+    if fallback:
+        res.notes += fallback
+        for r in res.rows:
+            if r.source == "grimoire":
+                r.source = "github-mirror"
     if not show_all:
         kept = [r for r in res.rows if not r.vendored]
         hidden = len(res.rows) - len(kept)
@@ -1788,7 +1795,9 @@ def _doctor_engine(engine: str) -> list[tuple[str, str | None, str]]:
         if res.error:
             out.append((check, res.error, ""))
         elif not res.rows:
-            out.append((check, "no results for a query that should match", ""))
+            why = "; ".join(res.notes)
+            msg = "no results for a query that should match"
+            out.append((check, f"{msg} ({why})" if why else msg, ""))
         else:
             out.append((check, None, res.rows[0].source))
     try:

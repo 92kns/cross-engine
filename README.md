@@ -171,7 +171,9 @@ cross-engine webkit sym RenderBox --kind class
 
 ## Freshness
 
-All three indexes track main, so line numbers can differ by a few hours of commits. searchfox and source.chromium.org are usually hours fresh. webkit falls back to Sourcegraph, which can be days behind, and prints a note when it does. Older revisions: `chromium cat|ls|log --ref <ref>` and `webkit search|cat|ls --ref <ref>`.
+All three indexes track main, so line numbers can differ by a few hours of commits. searchfox and source.chromium.org are usually hours fresh. webkit falls back to Sourcegraph, which can be days behind, and prints a note when it does.
+
+When source.chromium.org answers 401 (it has since late November 2026), chromium/blink switch to mirrors and print a note: search and find use Sourcegraph's `github.com/chromium/chromium` (slower, 10-30 s a query; `symbol:`, `usage:`, `class:` and `function:` become regex approximations), cat uses raw.githubusercontent.com, ls uses Gitiles, and log uses the GitHub commits API (60 requests an hour, or set `GITHUB_TOKEN`). Only the default chromium/src repo has a fallback. Older revisions: `chromium cat|ls|log --ref <ref>` and `webkit search|cat|ls --ref <ref>`.
 
 ## Config
 
@@ -183,6 +185,8 @@ All three indexes track main, so line numbers can differ by a few hours of commi
 | `CR_SEARCH_PROJECT` / `CR_SEARCH_REPO` | `chromium` / `chromium/src` |
 | `CR_SEARCH_API_KEY` | built-in key (source.chromium.org; override if it starts returning 401) |
 | `CR_SEARCH_DEBUG` | unset (`1` prints raw source.chromium.org responses to stderr) |
+| `CR_SEARCH_FALLBACK` | `auto` (mirrors after a 401; `always` skips source.chromium.org, `off` never falls back) |
+| `GITHUB_TOKEN` | none (only sent to api.github.com, for `chromium log` on the mirror) |
 | `SRC_ACCESS_TOKEN` | none (Sourcegraph token for webkit; raises rate limits) |
 
 Run `cross-engine chromium -h` or `cross-engine webkit -h` for the rest.

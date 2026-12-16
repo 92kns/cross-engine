@@ -15,6 +15,8 @@
 - Grimoire `/batch` calls return 200 with the real status inside. `_send_batch` raises on
   inner errors and retries 401s with a fresh request; `CR_SEARCH_DEBUG=1` prints the raw
   envelope. Look at that before guessing at a failure.
+- source.chromium.org 401s (since 2026-11-30) switch chromium/src to the GitHub-mirror
+  fallback (`docs/modes.md`); `CR_SEARCH_FALLBACK=off` tests Grimoire alone.
 - Grimoire treats bare text as regex (`query_for_chromium` escapes terms) and mishandles
   `(^|...)`, so anchors stay outside groups.
 - webkit: Sourcegraph line numbers are 0-based (add 1); raw files need a non-default

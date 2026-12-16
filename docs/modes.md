@@ -15,6 +15,14 @@ Read this before changing a backend or a `compare` mode.
 - chromium/blink: search, find (`/v1/contents/suggest`) and history go through the `/batch`
   envelope (`chromium._send_batch`); cat and ls use gRPC-web (`fetch_grpc_web`). Search and
   find only cover main; cat/ls/log take `--ref`.
+- chromium fallback (`_with_fallback`, `CR_SEARCH_FALLBACK`): a 401 raises
+  `GrimoireAuthError`; for chromium/src only, the client then marks Grimoire down for the
+  process and uses `mirror_search`/`mirror_find` (Sourcegraph `github.com/chromium/chromium`,
+  `translate_query` turns `symbol:` etc. into regexes; timeouts retry once), `mirror_file`
+  (raw GitHub), `mirror_directory` (Gitiles `?format=JSON`) and `mirror_history` (GitHub
+  commits API, smaller pages on 500). Notes are per-thread (`take_fallback_notes`):
+  `run_engine` adds them to the result and relabels rows `github-mirror`; the CLI prints
+  them to stderr.
 
 ## compare
 

@@ -130,7 +130,9 @@ class StreamResult:
 # ---------------------------------------------------------------------------
 
 
-def stream_search(query: str, *, display: int, context_lines: int) -> StreamResult:
+def stream_search(
+    query: str, *, display: int, context_lines: int, repo: str | None = None
+) -> StreamResult:
     params = urllib.parse.urlencode(
         {
             "q": query,
@@ -168,7 +170,7 @@ def stream_search(query: str, *, display: int, context_lines: int) -> StreamResu
                     raise RuntimeError(f"Search error: {msg}")
                 elif event == "done":
                     break
-    stale = _staleness(out.matches)
+    stale = _staleness(out.matches, repo or REPO)
     if stale:
         out.alerts.append(stale)
     return out
@@ -177,7 +179,7 @@ def stream_search(query: str, *, display: int, context_lines: int) -> StreamResu
 STALE_AFTER_HOURS = 24
 
 
-def _staleness(matches: list[dict[str, Any]]) -> str | None:
+def _staleness(matches: list[dict[str, Any]], repo: str) -> str | None:
     """Warn when Sourcegraph's mirror of the repo is more than a day old."""
     stamps = [m["repoLastFetched"] for m in matches if m.get("repoLastFetched")]
     if not stamps:
@@ -191,7 +193,7 @@ def _staleness(matches: list[dict[str, Any]]) -> str | None:
         return None
     age = f"{hours / 24:.1f} days" if hours >= 48 else f"{hours:.0f} hours"
     return (
-        f"Sourcegraph index of {REPO} is {age} old; very recent code may be missing. "
+        f"Sourcegraph index of {repo} is {age} old; very recent code may be missing. "
         "Line numbers match the commit in each result URL (use `cat --ref <commit>`)."
     )
 
