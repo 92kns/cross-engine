@@ -254,3 +254,18 @@ an hour, and cat requests pinned to a 40-digit commit hash after seven days.
 The SQLite store uses a 250 MB limit. Local checkouts, doctor, errors,
 reported partial results and authenticated requests bypass storage. Configuring
 credentials or nonstandard source hosts disables source caching conservatively.
+
+## Observed interoperability
+
+`cross-engine compare --interop css/css-anchor-position -L 5` compares
+[aligned experimental master runs](https://wpt.fyi/) on one WPT revision.
+Supply a directory prefix or test path. Firefox, Chrome and Safari may use
+different operating systems. Blink and Chromium both represent Chrome.
+
+The denominator counts files with observed outcomes across every selected
+browser. A file passes with PASS, or OK with all reported subtests passing.
+Missing, skipped, precondition failures, unknown outcomes and OK files without
+subtests are outside that denominator. Disagreements compare file outcomes and
+aggregate counts, which cannot identify individual failing assertions. The
+limit affects displayed rows only. JSON includes per-engine `interop` totals,
+versions, platform, revision, dates and links. Use `--wpt` for expectations.

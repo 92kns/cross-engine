@@ -61,6 +61,7 @@ from cross_engine_core import (
     run_engine,
 )
 from cross_engine_doctor import cmd_doctor
+from cross_engine_interop import interop
 from cross_engine_local import LocalBackend, add_roots, root_for, single_local
 from cross_engine_output import (
     brief_json,
@@ -1266,6 +1267,7 @@ def parse_engines(spec: str) -> list[str]:
 
 
 MODES = (
+    "interop",
     "perf",
     "defs",
     "find",
@@ -1481,7 +1483,16 @@ def cmd_compare(argv: list[str]) -> int:
         )
 
     request = Request(mode, raw, q, limit, show_all, since, opts.cache)
-    results = compare(backends, request, execute_mode)
+    if mode == "interop":
+        remote = [b.engine for b in backends if not isinstance(b, LocalBackend)]
+        online = interop(remote, raw, limit, Cache(opts.cache)) if remote else []
+        by_engine = {r.engine: r for r in online}
+        results = [
+            by_engine.get(e, EngineResult(e, error="--interop needs online WPT runs"))
+            for e in engines
+        ]
+    else:
+        results = compare(backends, request, execute_mode)
 
     for res in results:
         if (
@@ -1701,6 +1712,7 @@ Modes:
   --idl <Interface>        Each engine's IDL members side by side, with the
                            spec's IDL (from WPT) as a reference column
   --spec <url>             Code that cites a spec section (host + #fragment)
+  --interop <path>         Observed results from aligned wpt.fyi runs
   --wpt <test>             Each engine's expectations for a WPT test: Gecko
                            metadata, Blink and WebKit expectations and baselines.
                            Takes a test path, any engine's path, or a wpt.fyi URL.

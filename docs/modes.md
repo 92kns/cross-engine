@@ -67,3 +67,7 @@ lookups. Only unconfigured engines can opt into remote dispatch with
 benchmark directories. It classifies same-line instrumentation, ranks source
 references and interleaves categories. Local or path-scoped history checks
 100 recent commits. Online feature history checks 30 matching commit subjects.
+
+--interop requests one set of aligned experimental master runs and maps search
+columns by run ID, independent of engine and API order. Compute coverage before
+trimming rows. Never convert empty coverage into a pass percentage.

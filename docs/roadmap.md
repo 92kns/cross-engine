@@ -50,7 +50,7 @@ Do not push or publish.
   hour for mutable files and datasets, seven days for immutable revisions.
   Bound to 250 MB with LRU eviction, tolerate concurrency and failures, report
   age and provenance. Doctor always bypasses cache.
-- [ ] **5. WPT interoperability (High).** compare --interop accepts test paths
+- [x] **5. WPT interoperability (High).** compare --interop accepts test paths
   or directory prefixes. Select aligned Firefox, Chrome and Safari experimental
   master runs from wpt.fyi, query explicit IDs and report versions, OS, dates,
   revision and links. Separate file outcomes and subtest counts. Distinguish
@@ -102,3 +102,4 @@ M1 passed 36 offline tests, wheel smoke test and nine live probes (Blink via mir
 M2 checked local Firefox IntersectionObserver and isolated checkout tests. Next is performance research.
 M3 passed ranking fixtures and live IntersectionObserver searches across all three engines. Next is caching.
 M4 verified cache expiry, concurrent access, offline hits, bypass, exclusion and eviction. Next is WPT interoperability.
+M5 verified 566 live CSS anchor test files with 565 shared in the sampled run. Next are differences and ownership.
