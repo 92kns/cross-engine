@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, TextIO
 
 import webkit
+from cross_engine_common import RemoteFileNotFound, positive_limit
 
 # ---------------------------------------------------------------------------
 # Types
@@ -419,7 +420,7 @@ def _grimoire_file(
         response = fetch_grpc_web(key, body, timeout)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            raise RuntimeError(f"File not found: {path} at {ref}") from exc
+            raise RemoteFileNotFound(f"File not found: {path} at {ref}") from exc
         raise _http_error(exc) from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Network error: {exc.reason}") from exc
@@ -1467,7 +1468,7 @@ def _main(argv: list[str]) -> None:
         add_help=False,
     )
     parser.add_argument("args", nargs="*", help=argparse.SUPPRESS)
-    parser.add_argument("-L", "--limit", type=int, default=None)
+    parser.add_argument("-L", "--limit", type=positive_limit, default=None)
     parser.add_argument("-C", "--context", type=int, default=0, metavar="N")
     parser.add_argument("--json", nargs="?", const="", default=None, dest="json_fields")
     parser.add_argument("--ref", default=None)

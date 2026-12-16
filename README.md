@@ -81,7 +81,7 @@ Use `compare` to see the engines side by side, then the per-engine commands to d
 Common flags:
 
 - `--engines` takes a comma list (default `gecko,blink,webkit`). `blink` only covers `third_party/blink`, so for build, infra or docs topics use `--engines gecko,chromium,webkit`.
-- `-L` is per engine (default 10).
+- `-L` takes a positive integer per engine (default 10).
 - `--<engine>-path` limits one engine to a directory.
 - `--json` for agents (see below).
 
@@ -110,6 +110,8 @@ Takes a test path relative to the WPT root, any engine's path to it, or a wpt.fy
 - Gecko: `testing/web-platform/meta/<test>.ini` and its non-PASS expectations.
 - Blink: `TestExpectations`, `NeverFixTests` and `SlowTests` lines, plus `-expected.txt` baselines and their failing-subtest count.
 - WebKit: `TestExpectations` lines, plus the `-expected.txt` baseline's FAIL and PASS counts.
+
+An empty search doesn’t establish that a test passes. A missing metadata file or baseline is reported separately from a failed download.
 
 #### --news, --history
 

@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from functools import partial
+from http.client import HTTPException
 from pathlib import Path
 
 if sys.version_info < (3, 13):  # noqa: UP036 (friendly error on old Pythons)
@@ -38,7 +39,9 @@ if sys.version_info < (3, 13):  # noqa: UP036 (friendly error on old Pythons)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chromium
 import webkit
+from cross_engine_common import RemoteFileNotFound, positive_limit
 
+BACKEND_ERRORS = (RuntimeError, ValueError, OSError, HTTPException)
 VERSION = "cross-engine/0.2"
 SEARCHFOX = os.environ.get("CROSS_ENGINE_SEARCHFOX", "https://searchfox.org")
 GECKO_TREE = os.environ.get("CROSS_ENGINE_GECKO_TREE", "firefox-main")
@@ -489,7 +492,7 @@ def run_engine(job, engine: str, limit: int, show_all: bool) -> EngineResult:
         res = job()
     except TimeoutError:
         return EngineResult(engine, error="timed out")
-    except (RuntimeError, ValueError, OSError, urllib.error.URLError) as exc:
+    except BACKEND_ERRORS as exc:
         return EngineResult(engine, error=str(exc))
     fallback = chromium.take_fallback_notes()
     if fallback:
@@ -641,10 +644,12 @@ def gecko_flags(lines: list[str], term: str) -> list[dict]:
 def blink_flags(lines: list[str], term: str) -> list[dict]:
     """Parse runtime_enabled_features.json5 feature entries."""
     text = "\n".join(lines)
-    starts = [
-        (m.start(), m.group(1), text.count("\n", 0, m.start()) + 1)
-        for m in re.finditer(r'^\s*name:\s*"([^"]+)"', text, re.M)
-    ]
+    starts = []
+    offset = 0
+    for lno, line in enumerate(lines, 1):
+        if match := re.match(r'\s*name:\s*"([^"]+)"', line):
+            starts.append((offset, match.group(1), lno))
+        offset += len(line) + 1
     out = []
     for idx, (pos, name, lno) in enumerate(starts):
         if term not in _norm(name):
@@ -717,26 +722,27 @@ def webkit_flags(lines: list[str], term: str) -> list[dict]:
 
 
 def flag_engine(engine: str, term: str, limit: int) -> EngineResult:
+    return run_engine(partial(_flag_rows, engine, term, limit), engine, limit, True)
+
+
+def _flag_rows(engine: str, term: str, limit: int) -> EngineResult:
     path = FLAG_FILES[engine]
     norm = _norm(term)
     if not norm:
         return EngineResult(engine, error="empty flag name")
-    try:
-        if engine == "gecko":
-            lines = gecko_cat(path, None)
-            entries = gecko_flags(lines, norm)
-        elif engine == "webkit":
-            lines = webkit.fetch_file_contents(path)
-            entries = webkit_flags(lines, norm)
-        else:
-            try:
-                lines = chromium.fetch_file_contents(path)
-            except RuntimeError:
-                # source.chromium.org sometimes answers 401 for a moment.
-                lines = chromium.fetch_file_contents(path)
-            entries = blink_flags(lines, norm)
-    except (RuntimeError, ValueError, OSError, urllib.error.URLError) as exc:
-        return EngineResult(engine, error=str(exc))
+    if engine == "gecko":
+        lines = gecko_cat(path, None)
+        entries = gecko_flags(lines, norm)
+    elif engine == "webkit":
+        lines = webkit.fetch_file_contents(path)
+        entries = webkit_flags(lines, norm)
+    else:
+        try:
+            lines = chromium.fetch_file_contents(path)
+        except chromium.GrimoireAuthError:
+            # source.chromium.org sometimes answers 401 for a moment.
+            lines = chromium.fetch_file_contents(path)
+        entries = blink_flags(lines, norm)
     res = EngineResult(engine)
 
     def is_switch(e: dict) -> bool:
@@ -758,7 +764,7 @@ def flag_engine(engine: str, term: str, limit: int) -> EngineResult:
                 line=e["line"],
                 text=e["name"],
                 url=url,
-                source="github" if engine != "blink" else "grimoire",
+                source="github" if engine in ("gecko", "webkit") else "grimoire",
                 kind="flag" if is_switch(e) else "setting",
                 extra={"flag": e["name"], "value": e["value"], "status": e["status"]},
             )
@@ -1077,7 +1083,7 @@ def idl_engine(engine: str, name: str) -> EngineResult:
                 line=line,
                 text=header,
                 url=url,
-                source="searchfox" if engine != "blink" else "grimoire",
+                source="searchfox" if engine in ("gecko", "webkit") else "grimoire",
                 kind="idl",
                 extra={"members": found},
             )
@@ -1099,7 +1105,7 @@ def spec_members(results: list[EngineResult]) -> tuple[str, list[str]]:
             path, line = res.data["spec"]
             try:
                 block = idl_block(_fetch_lines(res.engine, path), line)
-            except (RuntimeError, OSError, urllib.error.URLError):
+            except BACKEND_ERRORS:
                 continue
             return path, idl_members(block)
     return "", []
@@ -1176,8 +1182,8 @@ NOT_PASS = re.compile(r"\b(FAIL|TIMEOUT|ERROR|CRASH|NOTRUN|PRECONDITION_FAILED)\
 
 def wpt_test_path(raw: str) -> str:
     t = raw.strip()
-    if "wpt.fyi/results/" in t:
-        t = t.split("wpt.fyi/results/", 1)[1].split("?", 1)[0]
+    if re.match(r"^(?:https?://)?wpt[.]fyi/results/", t):
+        t = urllib.parse.unquote(urllib.parse.urlsplit(t).path.split("/results/", 1)[1])
     for root in (
         *WPT_ROOTS.values(),
         "external/wpt/",
@@ -1186,6 +1192,7 @@ def wpt_test_path(raw: str) -> str:
     ):
         if root in t:
             t = t.split(root, 1)[1]
+            break
     t = t.strip("/")
     if not t or ".." in t.split("/"):
         raise ValueError("--wpt takes a test path, e.g. css/css-grid/grid-001.html")
@@ -1201,9 +1208,7 @@ def wpt_gecko(test: str) -> EngineResult:
     meta = f"testing/web-platform/meta/{test}.ini"
     try:
         lines = gecko_cat(meta, None)
-    except RuntimeError as exc:
-        if "not found" not in str(exc).lower():
-            raise
+    except RemoteFileNotFound:
         res.summary = "no metadata file: expected to pass"
         return res
     subtest = test.rsplit("/", 1)[-1]
@@ -1296,13 +1301,16 @@ def wpt_chromium(engine: str, test: str, limit: int) -> EngineResult:
         )
     if res.rows and not verdict:
         verdict.append(f"{len(res.rows)} expectation line(s) or platform baselines")
-    res.summary = "; ".join(verdict) or "no expectations or failure baseline: passes"
+    res.summary = (
+        "; ".join(verdict) or "no matching expectations or failure baseline found"
+    )
     return res
 
 
 def wpt_webkit(test: str, limit: int) -> EngineResult:
     res = EngineResult("webkit")
     out = webkit.search_files(f"file:TestExpectations {test}", limit=limit)
+    res.notes.extend(out.alerts)
     for f, _si, ln in webkit.iter_lines(out.files, limit):
         if ln.ranges:
             res.rows.append(
@@ -1332,7 +1340,7 @@ def wpt_webkit(test: str, limit: int) -> EngineResult:
                 kind="baseline",
             )
         )
-    except RuntimeError:
+    except RemoteFileNotFound:
         verdict = "no text baseline (a reftest, or not imported)"
     if res.rows and any(r.kind == "expectation" for r in res.rows):
         verdict += (
@@ -1346,12 +1354,8 @@ def wpt_engine(engine: str, raw: str, limit: int) -> EngineResult:
     test = wpt_test_path(raw)
     try:
         _fetch_lines(engine, WPT_ROOTS[engine] + test)
-    except RuntimeError as exc:
-        if "not found" in str(exc).lower():
-            return EngineResult(
-                engine, summary="test not found in this engine's WPT copy"
-            )
-        raise
+    except RemoteFileNotFound:
+        return EngineResult(engine, summary="test not found in this engine's WPT copy")
     if engine == "gecko":
         return wpt_gecko(test)
     if engine == "webkit":
@@ -1480,7 +1484,7 @@ def cmd_compare(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="cross-engine compare", add_help=False)
     p.add_argument("query", nargs="*")
     p.add_argument("--engines", default=",".join(ENGINES))
-    p.add_argument("-L", "--limit", type=int, default=10)
+    p.add_argument("-L", "--limit", type=positive_limit, default=10)
     p.add_argument("--json", action="store_true")
     for m in MODES:
         p.add_argument(f"--{m}", action="store_true")
@@ -1551,7 +1555,7 @@ def cmd_compare(argv: list[str]) -> int:
                 True,
             )
         if mode == "history":
-            return run_engine(partial(history_engine, e, raw), e, 10, True)
+            return run_engine(partial(history_engine, e, raw), e, limit, True)
         if mode == "idl":
             return run_engine(partial(idl_engine, e, raw), e, limit, True)
         return run_engine(partial(wpt_engine, e, raw, limit), e, limit, True)
@@ -1660,7 +1664,7 @@ def cmd_gecko(argv: list[str]) -> int:
 
     p = argparse.ArgumentParser(prog="cross-engine gecko", add_help=False)
     p.add_argument("args", nargs="*")
-    p.add_argument("-L", "--limit", type=int, default=None)
+    p.add_argument("-L", "--limit", type=positive_limit, default=None)
     p.add_argument("--path", default="")
     p.add_argument("--ref", default=None)
     p.add_argument("-n", "--number", action="store_true")
@@ -1702,7 +1706,7 @@ def cmd_gecko(argv: list[str]) -> int:
                     + "\n"
                 )
             return 0
-    except (RuntimeError, ValueError, OSError, urllib.error.URLError) as exc:
+    except BACKEND_ERRORS as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
 
@@ -1747,7 +1751,7 @@ def call_backend(main, argv: list[str]) -> int:
         return exc.code or 0
     except BrokenPipeError:
         raise
-    except (RuntimeError, ValueError, OSError, urllib.error.URLError) as exc:
+    except BACKEND_ERRORS as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
     return 0
@@ -1804,7 +1808,7 @@ def _doctor_engine(engine: str) -> list[tuple[str, str | None, str]]:
         lines = DOCTOR_CAT_FN[engine](DOCTOR_CAT[engine])
         err = None if any(line.strip() for line in lines) else "empty file"
         out.append(("cat", err, f"{len(lines)} lines"))
-    except (RuntimeError, ValueError, OSError, urllib.error.URLError) as exc:
+    except BACKEND_ERRORS as exc:
         out.append(("cat", str(exc), ""))
     return out
 

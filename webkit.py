@@ -26,6 +26,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from cross_engine_common import RemoteFileNotFound, positive_limit
+
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -296,7 +298,9 @@ def _github_raw(
             return _read_capped(resp, path)
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
-            raise RuntimeError(f"File not found: {path} at {ref or 'main'}") from exc
+            raise RemoteFileNotFound(
+                f"File not found: {path} at {ref or 'main'}"
+            ) from exc
         return None
     except (urllib.error.URLError, TimeoutError):
         return None
@@ -311,9 +315,15 @@ def _sourcegraph_raw(path: str, ref: str | None) -> bytes:
             ctype = resp.headers.get("Content-Type", "")
             data = _read_capped(resp, path)
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"File not found: {path} at {ref or 'HEAD'}") from exc
+        if exc.code != 404:
+            raise RuntimeError(
+                f"Sourcegraph returned HTTP {exc.code} for {path}"
+            ) from exc
+        raise RemoteFileNotFound(f"File not found: {path} at {ref or 'HEAD'}") from exc
     if "text/html" in ctype and data.lstrip()[:15].lower().startswith(b"<!doctype"):
-        raise RuntimeError(f"File not found: {path} at {ref or 'HEAD'}")
+        raise RuntimeError(
+            f"Sourcegraph returned HTML instead of file contents for {path}"
+        )
     return data
 
 
@@ -1037,7 +1047,7 @@ Examples:
 def main(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(prog="cross-engine webkit", add_help=False)
     parser.add_argument("args", nargs="*")
-    parser.add_argument("-L", "--limit", type=int, default=None)
+    parser.add_argument("-L", "--limit", type=positive_limit, default=None)
     parser.add_argument("-C", "--context", type=int, default=0)
     parser.add_argument("--json", nargs="?", const="", default=None, dest="json_fields")
     parser.add_argument("--ref", default=None)
