@@ -285,3 +285,19 @@ rules, applicable CODEOWNERS and WebKit contributor metadata where available.
 Lookups are bounded to 12 metadata files. Dynamic rules and complex patterns
 may be missed. Recent contributors are listed separately when formal reviewer
 rules are missing.
+
+## Feature history and public issues
+
+- `cross-engine compare --timeline ResizeObserver` separates the earliest
+  mention returned by GitHub, explicit default-enablement claims in the first
+  30 matching commit subjects, and published browser support versions from
+  [web-features](https://github.com/web-platform-dx/web-features).
+  A version's release date is independent of the rollout date. Commit search
+  may omit older history. Ambiguous names and unknowns are reported.
+- `cross-engine compare --bugs WebGPU --since 3m` searches Mozilla and WebKit
+  Bugzilla by summary and last change. Chromium results are public issue
+  references from up to 100 matching GitHub commits, dated by commit. Follow
+  the tracker link for direct search. The CLI cannot infer tracker status or
+  issue title from a commit. Both modes use public services and require
+  online access. GitHub's unauthenticated commit search quota is shared
+  across modes, including two searches per engine for timelines.

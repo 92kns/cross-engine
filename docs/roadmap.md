@@ -63,7 +63,7 @@ Do not push or publish.
   compare --owners resolves implementation paths, applicable Chromium OWNERS,
   moz.build components, CODEOWNERS and WebKit metadata including parent rules.
   Link evidence and separate recent contributors from formal owners.
-- [ ] **7. Timelines and bugs (High).** compare --timeline combines earliest
+- [x] **7. Timelines and bugs (High).** compare --timeline combines earliest
   GitHub commit mentions, verified enablement evidence and web-features support
   versions with release dates. Resolve normalized names, expose ambiguity and
   unknown dates. Keep mentions distinct from introduction. compare --bugs
@@ -104,3 +104,4 @@ M3 passed ranking fixtures and live IntersectionObserver searches across all thr
 M4 verified cache expiry, concurrent access, offline hits, bypass, exclusion and eviction. Next is WPT interoperability.
 M5 verified 566 live CSS anchor test files with 565 shared in the sampled run. Next are differences and ownership.
 M6 verified local Firefox ResizeObserver declaration, flag, component and history evidence plus ownership rule fixtures. Next are timelines and bugs.
+M7 passed timeline and bug probes. Chromium indexed history can start after published support. Next is MCP and 0.3.0 verification.

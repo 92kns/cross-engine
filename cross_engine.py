@@ -62,6 +62,7 @@ from cross_engine_core import (
     run_engine,
 )
 from cross_engine_doctor import cmd_doctor
+from cross_engine_history import bugs, timeline
 from cross_engine_interop import interop
 from cross_engine_local import LocalBackend, add_roots, root_for, single_local
 from cross_engine_output import (
@@ -725,9 +726,12 @@ def parse_since(text: str | None) -> str:
     m = re.fullmatch(r"(\d+)([dwmy])", text)
     if m:
         days = int(m.group(1)) * {"d": 1, "w": 7, "m": 30, "y": 365}[m.group(2)]
-        return (date.today() - timedelta(days=days)).isoformat()
+        try:
+            return (date.today() - timedelta(days=days)).isoformat()
+        except OverflowError as exc:
+            raise ValueError("--since is out of range") from exc
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-        return text
+        return date.fromisoformat(text).isoformat()
     raise ValueError("--since takes 2w, 30d, 3m, 1y or YYYY-MM-DD")
 
 
@@ -1284,6 +1288,8 @@ def parse_engines(spec: str) -> list[str]:
 
 
 MODES = (
+    "bugs",
+    "timeline",
     "owners",
     "diff",
     "interop",
@@ -1348,6 +1354,18 @@ def execute_mode(backend: Backend, request: Request) -> EngineResult:
         if isinstance(backend, LocalBackend):
             backend.resolve(backend.path)
             return backend.annotate(_execute(backend, request))
+        if request.mode == "timeline":
+            return timeline(
+                backend.engine, request.raw, request.limit, Cache(request.cache)
+            )
+        if request.mode == "bugs":
+            return bugs(
+                backend.engine,
+                request.raw,
+                request.since,
+                request.limit,
+                Cache(request.cache),
+            )
         if not request.cache or not public_only():
             return _execute(backend, request)
         return cached_compare(backend, request)
@@ -1409,7 +1427,13 @@ def _execute(backend: Backend, request: Request) -> EngineResult:
         return backend.find(raw, limit, request.show_all)
     if mode == "flag":
         return run_engine(partial(_flag_rows, e, raw, limit, backend), e, limit, True)
-    if isinstance(backend, LocalBackend) and mode in ("news", "history", "wpt"):
+    if isinstance(backend, LocalBackend) and mode in (
+        "news",
+        "history",
+        "wpt",
+        "bugs",
+        "timeline",
+    ):
         if mode == "news" and backend.user_path:
             return news_engine(backend, raw, request.since, limit)
         raise ValueError(f"local --{mode} unavailable (use --news with an engine path)")
@@ -1454,8 +1478,8 @@ def cmd_compare(argv: list[str]) -> int:
         )
         return 1
     mode = chosen[0] if chosen else "search"
-    if opts.since and mode != "news":
-        sys.stderr.write("Error: --since only applies to --news\n")
+    if opts.since and mode not in ("news", "bugs"):
+        sys.stderr.write("Error: --since only applies to --news and --bugs\n")
         return 1
 
     engines = parse_engines(opts.engines)
@@ -1757,6 +1781,8 @@ Modes:
   --wpt <test>             Each engine's expectations for a WPT test: Gecko
                            metadata, Blink and WebKit expectations and baselines.
                            Takes a test path, any engine's path, or a wpt.fyi URL.
+  --timeline <feature>     Commit evidence and published browser support
+  --bugs <term>            Bugzilla issues and linked Chromium issues
   --news <term>            Recent commits mentioning the term. With
                            --<engine>-path, commits in that directory instead
                            (use * as the term to list them all).
@@ -1772,7 +1798,7 @@ Flags:
                            blink only covers third_party/blink. For build, infra
                            or docs topics, use gecko,chromium,webkit.
   -L, --limit <n>          Results per engine (default: 10)
-  --since <when>           --news only: 2w, 30d, 3m, 1y or YYYY-MM-DD
+  --since <when>           --news or --bugs: 2w, 30d, 3m, 1y or YYYY-MM-DD
   --all                    Include third-party, vendored, generated and tooling
                            code (hidden by default: third_party/,
                            Source/ThirdParty/, PerformanceTests/, Websites/,

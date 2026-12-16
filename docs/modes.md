@@ -76,3 +76,8 @@ trimming rows. Never convert empty coverage into a pass percentage.
 Absence in a truncated or missing interface stays unknown. --owners resolves
 one target per engine and statically reads rules up its ancestor chain.
 Never execute checkout build scripts to derive ownership.
+
+--timeline shares in-flight web-features requests across workers, normalizes
+keys/names and joins supported versions to release dates. It reports matched
+commit evidence independently. --bugs uses Bugzilla REST for Gecko/WebKit and
+extracts crbug links and Chromium issue trailers from public GitHub commits.
