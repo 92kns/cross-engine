@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, TextIO
 
 import webkit
+from cross_engine_cache import cached_file
 from cross_engine_common import RemoteFileNotFound, positive_limit, record_backend
 
 # ---------------------------------------------------------------------------
@@ -1322,7 +1323,12 @@ def run_cat(
 ) -> None:
     spinner = Spinner("Fetching...").start()
     try:
-        lines = fetch_file_contents(path, ref=ref)
+        lines = cached_file(
+            ["chromium", scope().project, scope().repo],
+            path,
+            ref,
+            lambda: fetch_file_contents(path, ref=ref),
+        )
     finally:
         spinner.stop()
     if as_json:

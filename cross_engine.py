@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date, timedelta
 from functools import partial
 from pathlib import Path
@@ -38,6 +38,16 @@ if sys.version_info < (3, 13):  # noqa: UP036 (friendly error on old Pythons)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chromium
 import webkit
+from cross_engine_cache import (
+    DATA_TTL,
+    SEARCH_TTL,
+    Cache,
+    cached_file,
+    cat_cache,
+    cmd_cache,
+    enabled,
+    public_only,
+)
 from cross_engine_common import RemoteFileNotFound, positive_limit
 from cross_engine_core import (
     BACKEND_ERRORS,
@@ -1215,7 +1225,9 @@ def wpt_engine(engine: str, raw: str, limit: int) -> EngineResult:
 # ---------------------------------------------------------------------------
 
 
-def brief(term: str, backends: list[Backend], limit: int) -> dict[str, dict]:
+def brief(
+    term: str, backends: list[Backend], limit: int, cache: bool = False
+) -> dict[str, dict]:
     sections = {"flags": "flag", "files": "find", "definitions": "defs"}
     if re.fullmatch(r"[A-Z]\w+", term):
         sections["idl"] = "idl"
@@ -1225,7 +1237,7 @@ def brief(term: str, backends: list[Backend], limit: int) -> dict[str, dict]:
                 part: pool.submit(
                     execute_mode,
                     b,
-                    Request(mode, term, Query(term, "term"), limit, False),
+                    Request(mode, term, Query(term, "term"), limit, False, cache=cache),
                 )
                 for part, mode in sections.items()
             }
@@ -1315,9 +1327,48 @@ def execute_mode(backend: Backend, request: Request) -> EngineResult:
         if isinstance(backend, LocalBackend):
             backend.resolve(backend.path)
             return backend.annotate(_execute(backend, request))
-        return _execute(backend, request)
+        if not request.cache or not public_only():
+            return _execute(backend, request)
+        return cached_compare(backend, request)
     except BACKEND_ERRORS as exc:
         return EngineResult(backend.engine, error=str(exc) or type(exc).__name__)
+
+
+def cached_compare(backend: Backend, request: Request) -> EngineResult:
+    cache = Cache(True)
+    key = [
+        "compare-v1",
+        backend.engine,
+        backend.path,
+        backend.user_path,
+        asdict(request),
+        SEARCHFOX,
+        GECKO_TREE,
+        webkit.SEARCHFOX_TREE,
+        webkit.BACKEND,
+        chromium.FALLBACK,
+    ]
+    if hit := cache.get(key):
+        data, age = hit
+        try:
+            data["rows"] = [Row(**row) for row in data["rows"]]
+            result = EngineResult(**data)
+            result.notes.append(f"{backend.engine} cache hit, {age:.0f}s old")
+            return result
+        except (TypeError, KeyError, AttributeError):
+            pass
+    result = _execute(backend, request)
+    partial = any(
+        re.search(
+            "partial|unavailable|timed out|incomplete|failed|limit hit", note, re.I
+        )
+        for note in result.notes
+    )
+    if result.error is None and not result.data.get("partial") and not partial:
+        cache.put(
+            key, asdict(result), DATA_TTL if request.mode == "flag" else SEARCH_TTL
+        )
+    return result
 
 
 def _execute(backend: Backend, request: Request) -> EngineResult:
@@ -1352,6 +1403,7 @@ def cmd_compare(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="cross-engine compare", add_help=False)
     p.add_argument("query", nargs="*")
     add_roots(p)
+    p.add_argument("--cache", action=argparse.BooleanOptionalAction, default=enabled())
     p.add_argument("--allow-remote", action="store_true")
     p.add_argument("--engines", default=",".join(ENGINES))
     p.add_argument("-L", "--limit", type=positive_limit, default=10)
@@ -1416,7 +1468,7 @@ def cmd_compare(argv: list[str]) -> int:
             backends.append(RemoteBackend(e, paths[e], user_paths[e]))
 
     if mode == "brief":
-        parts = brief(raw, backends, min(limit, 5))
+        parts = brief(raw, backends, min(limit, 5), opts.cache)
         spec_path, spec = spec_members([p["idl"] for p in parts.values() if "idl" in p])
         if opts.json:
             write_json(brief_json(raw, parts, spec_path, spec))
@@ -1428,7 +1480,7 @@ def cmd_compare(argv: list[str]) -> int:
             else 1
         )
 
-    request = Request(mode, raw, q, limit, show_all, since)
+    request = Request(mode, raw, q, limit, show_all, since, opts.cache)
     results = compare(backends, request, execute_mode)
 
     for res in results:
@@ -1496,7 +1548,9 @@ def cmd_gecko(argv: list[str]) -> int:
             if not rest:
                 sys.stderr.write("Usage: cross-engine gecko cat <path> [--ref]\n")
                 return 1
-            lines = gecko_cat(rest, opts.ref)
+            lines = cached_file(
+                "gecko", rest, opts.ref, lambda: gecko_cat(rest, opts.ref)
+            )
             if opts.json:
                 write_json(
                     {
@@ -1605,6 +1659,7 @@ Commands:
   compare --news <term>    Recent commits per engine (--since 2w)
   compare --brief <name>   One page: flags, files, definitions, IDL
   doctor [--verbose|--json]  Check backend health, timing and fallback use
+  cache status|clear       Inspect or clear cached public data
   version                  Print the version
 
 Aliases: firefox=gecko, chrome=chromium, safari=webkit.
@@ -1656,6 +1711,7 @@ Modes:
   --brief <feature>        One Markdown page: flags, files, definitions and IDL
 
 Flags:
+  --cache, --no-cache      Cache public comparisons on disk (default off)
   --local                  Offline working trees from CROSS_ENGINE_<ENGINE>_ROOT
   --<engine>-root <dir>    Override a local root (--root for a single engine)
   --allow-remote           With --local, query unconfigured engines online
@@ -1713,6 +1769,8 @@ def main(argv: list[str]) -> int:
     if cmd in ("version", "--version"):
         sys.stdout.write(VERSION + "\n")
         return 0
+    if cmd == "cache":
+        return cmd_cache(rest)
     if cmd == "compare":
         return cmd_compare(rest)
     if cmd == "doctor":
@@ -1727,13 +1785,26 @@ def main(argv: list[str]) -> int:
         except BACKEND_ERRORS as exc:
             sys.stderr.write(f"Error: {exc}\n")
             return 1
+    if cmd in (*ENGINES, "chromium") and "cat" in rest:
+        use_cache = ("--cache" in rest or enabled()) and "--no-cache" not in rest
+        rest = [a for a in rest if a not in ("--cache", "--no-cache")]
+        if rest and rest[0] == "cat":
+            token = cat_cache.set(use_cache)
+            try:
+                return single_remote(cmd, rest)
+            finally:
+                cat_cache.reset(token)
+    return single_remote(cmd, rest)
+
+
+def single_remote(cmd: str, rest: list[str]) -> int:
     if cmd == "gecko":
         return cmd_gecko(rest)
     if cmd == "webkit":
         return call_backend(webkit.main, rest)
     if cmd in ("blink", "chromium"):
         return cmd_chromium(cmd, rest)
-    sys.stderr.write(f"Error: unknown engine or command {argv[0]!r}\n\n{USAGE}")
+    sys.stderr.write(f"Error: unknown engine or command {cmd!r}\n\n{USAGE}")
     return 1
 
 

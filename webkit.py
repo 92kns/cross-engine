@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from cross_engine_cache import cached_file
 from cross_engine_common import (
     RemoteFileNotFound,
     positive_limit,
@@ -978,7 +979,9 @@ def run_searchfox_cli(command: str, arg: str, depth: int | None) -> None:
 
 def run_cat(path: str, *, ref: str | None, number_lines: bool) -> None:
     with progress("Fetching..."):
-        lines = fetch_file_contents(path, ref=ref)
+        lines = cached_file(
+            "webkit", path, ref, lambda: fetch_file_contents(path, ref=ref)
+        )
     for i, line in enumerate(lines, 1):
         sys.stdout.write(f"{i:6}\t{line}\n" if number_lines else line + "\n")
 

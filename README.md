@@ -240,3 +240,17 @@ engine shares its limit across categories. JSON rows include `category` and
 search. Performance test directories are searched even when ordinary compare
 would hide them. The counts describe returned evidence only. Commit subjects
 and source matches cannot establish a measured regression.
+
+## Opt-in disk cache
+
+Add `--cache` to compare or remote cat commands, or set `CROSS_ENGINE_CACHE=1`.
+Use `--no-cache` to bypass it. Run `cross-engine cache status` or
+`cross-engine cache clear` to manage it. Cached content is stored unencrypted
+under `$XDG_CACHE_HOME/cross-engine` (default `~/.cache/cross-engine`), or
+`CROSS_ENGINE_CACHE_DIR`. Hits report their age.
+
+Searches expire after 15 minutes, flags, datasets and mutable files after
+an hour, and cat requests pinned to a 40-digit commit hash after seven days.
+The SQLite store uses a 250 MB limit. Local checkouts, doctor, errors,
+reported partial results and authenticated requests bypass storage. Configuring
+credentials or nonstandard source hosts disables source caching conservatively.

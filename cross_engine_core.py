@@ -95,6 +95,7 @@ class Request:
     limit: int
     show_all: bool
     since: str = ""
+    cache: bool = False
 
 
 def compare(

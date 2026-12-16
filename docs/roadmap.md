@@ -42,7 +42,7 @@ Do not push or publish.
   categories within -L per engine. Include category, reason and source in JSON.
   Report unavailable history as partial. Source matches cannot establish
   performance regressions. Dashboard metrics are outside this release.
-- [ ] **4. Persistent cache (Medium).** Opt in with --cache or CROSS_ENGINE_CACHE=1,
+- [x] **4. Persistent cache (Medium).** Opt in with --cache or CROSS_ENGINE_CACHE=1,
   override with --no-cache. Add cache status and cache clear. SQLite in user
   cache storage, keyed by backend, endpoint, query, scope, revision and format.
   Successful public responses only. Exclude credentials, authenticated responses,
@@ -101,3 +101,4 @@ applicable.
 M1 passed 36 offline tests, wheel smoke test and nine live probes (Blink via mirror). Next is local checkout support.
 M2 checked local Firefox IntersectionObserver and isolated checkout tests. Next is performance research.
 M3 passed ranking fixtures and live IntersectionObserver searches across all three engines. Next is caching.
+M4 verified cache expiry, concurrent access, offline hits, bypass, exclusion and eviction. Next is WPT interoperability.
