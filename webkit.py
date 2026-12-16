@@ -29,6 +29,7 @@ from typing import Any
 from cross_engine_cache import cached_file
 from cross_engine_common import (
     RemoteFileNotFound,
+    mark_partial,
     positive_limit,
     record_backend,
     record_index_fetch,
@@ -128,6 +129,7 @@ class Symbol:
 
 @dataclass
 class StreamResult:
+    partial: bool = False
     matches: list[dict[str, Any]] = field(default_factory=list)
     match_count: int = 0
     alerts: list[str] = field(default_factory=list)
@@ -157,6 +159,7 @@ def stream_search(
     )
     out = StreamResult()
     event = ""
+    complete = False
     with _open(req) as resp:
         for raw in resp:
             line = raw.decode("utf-8", "replace").rstrip("\r\n")
@@ -168,16 +171,24 @@ def stream_search(
                     out.matches.extend(data)
                 elif event == "progress" and isinstance(data, dict):
                     out.match_count = data.get("matchCount", out.match_count)
+                    if data.get("done"):
+                        complete = True
+                        if data.get("skipped"):
+                            out.partial = True
                 elif event == "alert" and isinstance(data, dict):
                     msg = data.get("title", "")
                     if data.get("description"):
                         msg += f": {data['description']}"
                     out.alerts.append(msg)
+                    out.partial = True
                 elif event == "error":
                     msg = data.get("message") if isinstance(data, dict) else data
                     raise RuntimeError(f"Search error: {msg}")
                 elif event == "done":
+                    complete = True
                     break
+    if not complete:
+        out.partial = True
     stale = _staleness(out.matches, repo or REPO)
     if stale:
         out.alerts.append(stale)
@@ -774,6 +785,8 @@ def search_files(
     res = stream_search(
         scoped_query(query, ref, limit), display=limit * 3, context_lines=context_lines
     )
+    if res.partial:
+        mark_partial("Sourcegraph returned incomplete results")
     out.alerts += res.alerts
     out.total = res.match_count
     out.files = [parse_content(m) for m in res.matches if m.get("type") == "content"]

@@ -91,6 +91,18 @@ class InteropTests(unittest.TestCase):
         self.assertIsNone(gecko.rows[0].extra["disagreement"])
         self.assertIn("unknown", gecko.rows[0].text)
 
+    def test_pinned_runs(self):
+        results = interop(["gecko"], "css", 1, self.cache, (3, 2, 1))
+        self.assertIsNone(results[0].error)
+        self.assertIn(
+            "run_id=3&run_id=2&run_id=1", self.fetch.call_args_list[0].args[0]
+        )
+
+    def test_pinned_mismatch(self):
+        results = interop(["gecko"], "css", 1, self.cache, (3, 2, 4))
+        self.assertIn("different run IDs", results[0].error)
+        self.cache.put.assert_not_called()
+
     def test_empty(self):
         for result in self.compare():
             self.assertFalse(result.error)

@@ -56,8 +56,10 @@ def _probe(backend: Backend, check: str) -> dict:
                     detail = result.rows[0].source
         except TimeoutError:
             error = "timed out"
-        except BACKEND_ERRORS as exc:
-            error = str(exc) or type(exc).__name__
+        except Exception as exc:
+            error = (str(exc) if isinstance(exc, BACKEND_ERRORS) else "") or type(
+                exc
+            ).__name__
         # Reads and failed requests may leave notes outside the EngineResult.
         notes.extend(chromium.take_fallback_notes())
     return {
@@ -105,6 +107,9 @@ def cmd_doctor(argv: list[str], backends: list[Backend], cli: str | None) -> int
     parser.add_argument(
         "--json", action="store_true", help="emit all diagnostics as JSON"
     )
+    parser.add_argument(
+        "--research", action="store_true", help="Also check public research providers"
+    )
     args = parser.parse_args(argv)
     version = platform.python_version()
     if not args.json:
@@ -113,12 +118,65 @@ def cmd_doctor(argv: list[str], backends: list[Backend], cli: str | None) -> int
         print(f"{'searchfox-cli':<15} {found}")
         print("\nlive check (search, find, cat per engine)")
     report = doctor_report(backends, cli)
+    if args.research:
+        report["checks"].extend(research_checks())
+        report["ok"] = all(c["ok"] for c in report["checks"])
     if args.json:
         write_json(report)
     else:
         for item in report["checks"]:
             _print_check(item, args.verbose)
     return 0 if report["ok"] else 1
+
+
+def research_checks():
+    """Opt-in probes, independent of disk cache or credentials."""
+    from cross_engine_cache import Cache
+    from cross_engine_history import bugs, timeline
+    from cross_engine_interop import interop
+
+    cache = Cache(False)
+
+    def probe(item):
+        engine, check, provider, job = item
+        start = perf_counter()
+        result = job()
+        error = result.error
+        if not error and (not result.rows or result.data.get("partial")):
+            error = "empty or incomplete research response"
+        return dict(
+            engine=engine,
+            check=check,
+            backend=provider,
+            duration_ms=round((perf_counter() - start) * 1000, 3),
+            ok=not error,
+            error=error,
+            detail=f"{len(result.rows)} rows",
+            index_last_fetched=None,
+            fallback=False,
+            notes=result.notes,
+        )
+
+    probes = [
+        (
+            "gecko",
+            "interop",
+            "wpt.fyi",
+            lambda: interop(["gecko"], "resize-observer", 1, cache)[0],
+        ),
+        (
+            "gecko",
+            "timeline",
+            "web-features + GitHub",
+            lambda: timeline("gecko", "ResizeObserver", 3, cache),
+        ),
+        *(
+            (e, "bugs", "Bugzilla", lambda e=e: bugs(e, "WebGPU", "", 1, cache))
+            for e in ("gecko", "webkit")
+        ),
+    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(probe, probes))
 
 
 def doctor_report(backends: list[Backend], cli: str | None) -> dict:

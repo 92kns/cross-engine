@@ -7,10 +7,20 @@ from dataclasses import dataclass, field
 from http.client import HTTPException
 from typing import Protocol
 
-import chromium
+from cross_engine_common import capture_partial, take_fallback_notes
 
 SCHEMA_VERSION = 1
-BACKEND_ERRORS = (RuntimeError, ValueError, OSError, HTTPException)
+BACKEND_ERRORS = (
+    RuntimeError,
+    ValueError,
+    OSError,
+    HTTPException,
+    KeyError,
+    TypeError,
+    AttributeError,
+    IndexError,
+    OverflowError,
+)
 DOC_BUILD = re.compile(
     r"\.(md|rst)$|(^|/)docs?/|(^|/)(BUILD\.gn|moz\.build|CMakeLists\.txt)$"
     r"|\.(gni|configure|xcconfig|cmake|mozbuild)$"
@@ -58,12 +68,40 @@ class EngineResult:
     start: list[str] = field(default_factory=list)  # docs/build hits (search)
     data: dict = field(default_factory=dict)  # mode-specific, e.g. IDL members
 
+    def incomplete(self, reason: str) -> None:
+        self.data["partial"] = True
+        if reason not in self.notes:
+            self.notes.append(reason)
+
+
+def guarded(engine: str, job: Callable[[], EngineResult]) -> EngineResult:
+    """Contain provider faults at the worker boundary, including nested calls."""
+    try:
+        with capture_partial() as reasons:
+            result = job()
+        for reason in reasons:
+            result.incomplete(reason)
+        return result
+    except TimeoutError:
+        return EngineResult(engine, error="timed out")
+    except (KeyError, IndexError, TypeError, AttributeError) as exc:
+        return EngineResult(
+            engine, error=f"invalid provider response ({type(exc).__name__})"
+        )
+    except BACKEND_ERRORS as exc:
+        return EngineResult(engine, error=str(exc) or type(exc).__name__)
+    except Exception as exc:
+        return EngineResult(
+            engine, error=f"unexpected backend failure ({type(exc).__name__})"
+        )
+
 
 @dataclass(frozen=True)
 class Query:
     text: str
     mode: str  # "term", "phrase" or "regex"
     case: bool = False
+    portable: bool = False  # internally generated, ripgrep-compatible pattern
 
 
 class Backend(Protocol):
@@ -84,7 +122,10 @@ class Backend(Protocol):
     def find(self, name: str, limit: int, show_all: bool = True) -> EngineResult: ...
     def read(self, path: str, ref: str | None = None) -> list[str]: ...
     def list_dir(self, path: str, ref: str | None = None) -> list[tuple[str, str]]: ...
-    def history(self, path: str, since: str, limit: int) -> list[Row]: ...
+    def idl_hits(self, name: str, limit: int) -> EngineResult: ...
+    def history(
+        self, path: str, since: str, limit: int, term: str = ""
+    ) -> list[Row]: ...
 
 
 @dataclass(frozen=True)
@@ -96,6 +137,7 @@ class Request:
     show_all: bool
     since: str = ""
     cache: bool = False
+    run_ids: tuple[int, ...] = ()
 
 
 def compare(
@@ -105,21 +147,23 @@ def compare(
 ) -> list[EngineResult]:
     """Keep results ordered even when engines finish out of order."""
     with ThreadPoolExecutor(max_workers=len(backends)) as pool:
-        return list(pool.map(lambda backend: execute(backend, request), backends))
+        return list(
+            pool.map(
+                lambda backend: guarded(
+                    backend.engine, lambda: execute(backend, request)
+                ),
+                backends,
+            )
+        )
 
 
 def run_engine(
     job: Callable[[], EngineResult], engine: str, limit: int, show_all: bool
 ) -> EngineResult:
     """Run one engine's job, turn failures into an error, and trim the rows."""
-    chromium.take_fallback_notes()  # drop leftovers from this pool thread
-    try:
-        res = job()
-    except TimeoutError:
-        return EngineResult(engine, error="timed out")
-    except BACKEND_ERRORS as exc:
-        return EngineResult(engine, error=str(exc) or type(exc).__name__)
-    fallback = chromium.take_fallback_notes()
+    take_fallback_notes()  # drop leftovers from this pool thread
+    res = guarded(engine, job)
+    fallback = take_fallback_notes()
     if fallback:
         res.notes += fallback
         for r in res.rows:

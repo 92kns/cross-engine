@@ -5,6 +5,55 @@
   "required": ["schema_version", "query"],
   "properties": {
     "schema_version": {"const": 1},
+    "partial": {"$ref": "#/$defs/strings"},
+    "spec_sources": {
+      "type": "object",
+      "required": ["engine", "paths", "partial"],
+      "properties": {
+        "engine": {"type": "string"},
+        "paths": {"$ref": "#/$defs/strings"},
+        "partial": {"type": "boolean"}
+      }
+    },
+    "diff": {
+      "type": "object",
+      "required": ["members", "common", "different", "uncertain", "incomplete", "flags"],
+      "properties": {
+        "members": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": {"enum": ["present", "unknown", "not_seen"]}
+          }
+        },
+        "common": {"$ref": "#/$defs/strings"},
+        "different": {"$ref": "#/$defs/strings"},
+        "uncertain": {"$ref": "#/$defs/strings"},
+        "incomplete": {"$ref": "#/$defs/strings"},
+        "flags": {"type": "object", "additionalProperties": {"type": "array"}}
+      }
+    },
+    "interop": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["run", "matched", "shared", "disagreements", "shared_passes", "pass_percent", "outcomes"],
+        "properties": {
+          "run": {"type": "object", "required": ["id", "browser_name", "labels"]},
+          "matched": {"$ref": "#/$defs/count"},
+          "shared": {"$ref": "#/$defs/count"},
+          "disagreements": {"$ref": "#/$defs/count"},
+          "shared_passes": {"type": ["integer", "null"], "minimum": 0},
+          "pass_percent": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+          "outcomes": {"type": "object", "additionalProperties": {"$ref": "#/$defs/count"}}
+        }
+      }
+    },
+    "perf": {"$ref": "#/$defs/research"},
+    "timeline": {"$ref": "#/$defs/research"},
+    "bugs": {"$ref": "#/$defs/research"},
+    "news": {"$ref": "#/$defs/research"},
+    "owners": {"$ref": "#/$defs/research"},
     "query": {
       "type": "object",
       "required": ["type", "text"],
@@ -49,6 +98,24 @@
     }
   },
   "$defs": {
+    "count": {"type": "integer", "minimum": 0},
+    "research": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "target": {"type": "string"},
+          "selection": {"enum": ["heuristic", "exact"]},
+          "alternatives": {"$ref": "#/$defs/strings"},
+          "partial": {"type": "boolean"},
+          "tracker": {"type": "string"},
+          "scanned": {"$ref": "#/$defs/count"},
+          "commits_checked": {"$ref": "#/$defs/count"},
+          "searches": {"type": "array", "items": {"type": "object", "required": ["path", "hits", "targeted", "failed"]}},
+          "candidates": {"oneOf": [{"$ref": "#/$defs/strings"}, {"type": "object", "additionalProperties": {"$ref": "#/$defs/count"}}]}
+        }
+      }
+    },
     "strings": {"type": "array", "items": {"type": "string"}},
     "messages": {"type": "object", "additionalProperties": {"type": "string"}},
     "lists": {"type": "object", "additionalProperties": {"$ref": "#/$defs/strings"}},
@@ -75,7 +142,14 @@
           "text": {"type": "string"},
           "url": {"type": "string"},
           "source": {"type": "string"},
-          "kind": {"type": "string"}
+          "kind": {"type": "string"},
+          "category": {"enum": ["benchmark", "instrumentation", "implementation", "history"]},
+          "match": {"enum": ["subject", "body"]},
+          "date_kind": {"enum": ["commit", "last_change"]},
+          "subtests_passed": {"type": ["integer", "null"]},
+          "subtests_total": {"type": ["integer", "null"]},
+          "disagreement": {"type": ["boolean", "null"]},
+          "shared": {"type": "boolean"}
         }
       }
     }

@@ -1,10 +1,77 @@
 """Shared CLI validation and backend errors."""
 
 import argparse
+import os
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+
+VERSION = "0.3.0"
+DEFAULT_ENGINES = ("gecko", "blink", "webkit")
+ENGINES = (*DEFAULT_ENGINES, "chromium")
+REPOS = {
+    "gecko": "mozilla-firefox/firefox",
+    "webkit": "WebKit/WebKit",
+    "blink": "chromium/chromium",
+    "chromium": "chromium/chromium",
+}
+MODES = (
+    "bugs",
+    "timeline",
+    "owners",
+    "diff",
+    "interop",
+    "perf",
+    "defs",
+    "find",
+    "flag",
+    "news",
+    "history",
+    "idl",
+    "spec",
+    "wpt",
+    "brief",
+)
+ONLINE_ONLY = {"interop", "timeline", "bugs", "history"}
+
+
+_fallback = threading.local()
+
+
+def record_fallback(message: str) -> None:
+    notes = _fallback.__dict__.setdefault("items", [])
+    if message not in notes:
+        notes.append(message)
+
+
+def take_fallback_notes() -> list[str]:
+    """Drain mirror diagnostics in the thread that executed the request."""
+    return _fallback.__dict__.pop("items", [])
+
+
+def github_token() -> str | None:
+    return os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+
+
+_partial = ContextVar[list[str] | None]("partial", default=None)
+
+
+@contextmanager
+def capture_partial():
+    reasons = []
+    token = _partial.set(reasons)
+    try:
+        yield reasons
+    finally:
+        _partial.reset(token)
+
+
+def mark_partial(reason: str) -> None:
+    reasons = _partial.get()
+    if reasons is not None and reason not in reasons:
+        reasons.append(reason)
 
 
 @dataclass

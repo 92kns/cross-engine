@@ -1,6 +1,7 @@
 """Read-only working-tree backend. No implicit remote operations."""
 
 import argparse
+import heapq
 import os
 import re
 import shutil
@@ -12,9 +13,15 @@ from urllib.parse import quote
 
 import chromium
 import webkit
-from cross_engine_common import RemoteFileNotFound, positive_limit
+from cross_engine_common import (
+    ENGINES,
+    RemoteFileNotFound,
+    mark_partial,
+    positive_limit,
+)
 from cross_engine_core import EngineResult, Query, Row, is_vendored, run_engine
 from cross_engine_output import write_json
+from cross_engine_parsers import IDL_DEF, WPT_ROOTS
 
 SKIP = (
     ".git",
@@ -29,7 +36,6 @@ SKIP = (
     "WebKitBuild",
     "target",
 )
-ENGINES = ("gecko", "blink", "chromium", "webkit")
 
 
 def add_roots(parser: argparse.ArgumentParser) -> None:
@@ -165,6 +171,7 @@ class LocalBackend:
         case: bool = False,
         regex: bool = False,
         suffix: str = "",
+        filename: str = "",
     ):
         base = self.resolve(self.path)
         if not base.is_dir():
@@ -177,11 +184,15 @@ class LocalBackend:
                 "--no-ignore",
                 "--hidden",
                 "-0",
-                "--sort",
-                "path",
+                "--threads",
+                "6",
                 "--max-filesize",
                 str(webkit.MAX_FILE_BYTES),
             ]
+            if filename and re.fullmatch(r"[\w. -]+", filename):
+                args.extend(
+                    ["--iglob", f"*{filename}*", "--iglob", f"**/*{filename}*/**"]
+                )
             if suffix:
                 args.extend(["-g", "*" + suffix])
             for name in (*SKIP, "obj-*", ".env*"):
@@ -198,16 +209,30 @@ class LocalBackend:
                 )
             else:
                 args.append("--files")
-            result = subprocess.run(
-                [*args, "."], cwd=base, capture_output=True, check=False
-            )
-            if result.returncode in (0, 1):
-                for raw in result.stdout.split(b"\0"):
-                    if raw:
-                        yield (
-                            (base / os.fsdecode(raw)).relative_to(self.base).as_posix()
-                        )
-                return
+            # Consume hits as they arrive. Close the pipe on early return so
+            # a small result limit does not wait for a full checkout scan.
+            with subprocess.Popen(
+                [*args, "."],
+                cwd=base,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            ) as process:
+                pending = b""
+                try:
+                    while chunk := process.stdout.read1(65536):
+                        *paths, pending = (pending + chunk).split(b"\0")
+                        for raw in paths:
+                            yield (
+                                (base / os.fsdecode(raw))
+                                .relative_to(self.base)
+                                .as_posix()
+                            )
+                    if process.wait() in (0, 1):
+                        return
+                    mark_partial("ripgrep failed, falling back to filesystem traversal")
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
         for parent, dirs, files in base.walk():
             dirs[:] = sorted(
                 d for d in dirs if not excluded(d) and not (parent / d).is_symlink()
@@ -245,6 +270,8 @@ class LocalBackend:
         portable = q.mode == "regex" and bool(
             re.fullmatch(r"[a-zA-Z0-9]+(?:\[-_\]\?[a-zA-Z0-9]+)*", q.text)
         )
+        # Only pass known-compatible patterns to ripgrep.
+        portable |= q.portable
         for path in self.files(
             q.text if q.mode != "regex" or portable else "",
             q.case or defs,
@@ -286,37 +313,52 @@ class LocalBackend:
 
     def find(self, name: str, limit: int, show_all: bool = True) -> EngineResult:
         def job():
-            res = EngineResult(self.engine)
-            seen = set()
-            for path in self.files():
-                if name.casefold() not in path.casefold() or (
-                    not show_all and is_vendored(path)
-                ):
-                    continue
-                for p in [*reversed(Path(path).parents), Path(path)]:
-                    if name.casefold() not in p.as_posix().casefold() or p in seen:
+            def candidates():
+                seen_dirs = set()
+                folded = name.casefold()
+                for path in self.files(filename=name):
+                    if folded not in path.casefold() or (
+                        not show_all and is_vendored(path)
+                    ):
                         continue
-                    seen.add(p)
-                    directory = p != Path(path)
-                    res.rows.append(
-                        Row(
-                            self.engine,
-                            p.as_posix() + ("/" if directory else ""),
-                            0,
-                            "",
-                            "",
-                            "local",
-                            "dir" if directory else "file",
+                    yield Row(self.engine, path, 0, "", "", "local", "file")
+                    for parent in Path(path).parents:
+                        directory = parent.as_posix()
+                        if folded not in directory.casefold() or directory in seen_dirs:
+                            break
+                        seen_dirs.add(directory)
+                        yield Row(
+                            self.engine, directory + "/", 0, "", "", "local", "dir"
                         )
-                    )
-                    break
-                if len(res.rows) >= limit:
-                    break
-            return res
+
+            def rank(row):
+                p = Path(row.path)
+                return (
+                    p.name.casefold() != name.casefold(),
+                    p.stem.casefold() != name.casefold(),
+                    name.casefold() not in p.name.casefold(),
+                    p.suffix not in (".cpp", ".cc", ".rs", ".mm", ".js"),
+                    len(row.path),
+                    row.path,
+                )
+
+            return EngineResult(
+                self.engine, heapq.nsmallest(limit, candidates(), key=rank)
+            )
 
         return run_engine(job, self.engine, limit, True)
 
-    def history(self, path: str, since: str, limit: int) -> list[Row]:
+    def idl_hits(self, name: str, limit: int) -> EngineResult:
+        q = Query(IDL_DEF.format(name=name), "regex", True, portable=True)
+        suffix = ".webidl" if self.engine == "gecko" else ".idl"
+        hits = self.matches(q, limit, suffix=suffix)
+        if self.engine == "gecko" and not self.user_path:
+            root = WPT_ROOTS["gecko"] + "interfaces"
+            if self.resolve(root).is_dir():
+                hits.rows += self.scoped(root).matches(q, limit, suffix=".idl").rows
+        return hits
+
+    def history(self, path: str, since: str, limit: int, term: str = "") -> list[Row]:
         self.resolve(path)
         args = [
             "log",
@@ -324,8 +366,10 @@ class LocalBackend:
             "--format=%H%x09%cs%x09%an%x09%s",
             f"-n{limit}",
         ]
+        if term:
+            args.extend(["--fixed-strings", "--regexp-ignore-case", "--grep=" + term])
         if since:
-            args.append("--since=" + since)
+            args.append("--since=" + since + "T00:00:00Z")
         try:
             lines = self._git(*args, "--", path or ".").splitlines()
         except subprocess.TimeoutExpired as exc:
@@ -369,6 +413,17 @@ def single_local(engine: str, argv: list[str]) -> int:
     opts = parser.parse_intermixed_args(argv)
     backend = LocalBackend(engine, opts.root or root_for(opts, engine), opts.path)
     sub = opts.args[0]
+    if sub in (
+        "log",
+        "repos",
+        "define",
+        "sym",
+        "sf",
+        "history",
+        "calls-to",
+        "calls-from",
+    ):
+        raise ValueError(f"{sub} is unavailable locally")
     arg = " ".join(
         opts.args[1:] if sub in ("cat", "ls", "search", "find") else opts.args
     )

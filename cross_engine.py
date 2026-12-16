@@ -49,7 +49,16 @@ from cross_engine_cache import (
     enabled,
     public_only,
 )
-from cross_engine_common import RemoteFileNotFound, positive_limit
+from cross_engine_common import DEFAULT_ENGINES as ENGINES
+from cross_engine_common import (
+    MODES,
+    ONLINE_ONLY,
+    RemoteFileNotFound,
+    mark_partial,
+    positive_limit,
+)
+from cross_engine_common import REPOS as GITHUB_REPOS
+from cross_engine_common import VERSION as RELEASE
 from cross_engine_core import (
     BACKEND_ERRORS,
     SCHEMA_VERSION,
@@ -59,6 +68,7 @@ from cross_engine_core import (
     Request,
     Row,
     compare,
+    guarded,
     is_vendored,
     run_engine,
 )
@@ -98,14 +108,13 @@ from cross_engine_parsers import (
 )
 from cross_engine_perf import perf
 
-VERSION = "cross-engine/0.3.0"
+VERSION = f"cross-engine/{RELEASE}"
 SEARCHFOX = os.environ.get("CROSS_ENGINE_SEARCHFOX", "https://searchfox.org")
 GECKO_TREE = os.environ.get("CROSS_ENGINE_GECKO_TREE", "firefox-main")
-GECKO_GITHUB = "mozilla-firefox/firefox"  # official git repo; raw files and ls
+GECKO_GITHUB = GITHUB_REPOS["gecko"]  # official git repo; raw files and ls
 WEBKIT_TREE = "wubkat"
 TIMEOUT = float(os.environ.get("CROSS_ENGINE_TIMEOUT", "60"))
 
-ENGINES = ("gecko", "blink", "webkit")
 ALIASES = {"firefox": "gecko", "chrome": "chromium", "safari": "webkit"}
 # blink is chromium/src scoped to third_party/blink; chromium is the whole tree.
 DEFAULT_PATHS = {"blink": "third_party/blink"}
@@ -219,7 +228,7 @@ def gecko_rows(q: Query, path: str, defs: bool) -> EngineResult:
     )
     res.rows = searchfox_rows(data, defs_of=q.text if defs else None)
     if data.get("*timedout*"):
-        res.notes.append("searchfox timed out; results may be partial")
+        res.incomplete("searchfox timed out, results may be partial")
     return res
 
 
@@ -227,6 +236,8 @@ def searchfox_find(engine: str, tree: str, name: str, path: str) -> EngineResult
     res = EngineResult(engine)
     data = searchfox_search(f"path:{name}", tree=tree, path=path.strip("/"))
     res.rows = searchfox_rows(data, engine=engine, tree=tree, files_only=True)
+    if data.get("*timedout*"):
+        res.incomplete("searchfox timed out, filename results may be partial")
     return res
 
 
@@ -472,7 +483,16 @@ def _flag_rows(
                 url=url,
                 source="github" if engine in ("gecko", "webkit") else "grimoire",
                 kind="flag" if is_switch(e) else "setting",
-                extra={"flag": e["name"], "value": e["value"], "status": e["status"]},
+                extra={
+                    "flag": e["name"],
+                    "value": e["value"],
+                    "status": e["status"],
+                    **(
+                        {"branches": e["branches"]}
+                        if len(e.get("branches", [])) > 1
+                        else {}
+                    ),
+                },
             )
         )
     if len(entries) > limit:
@@ -488,13 +508,6 @@ def _flag_rows(
 # ---------------------------------------------------------------------------
 # Commit history (compare --news, --history) via GitHub and Grimoire
 # ---------------------------------------------------------------------------
-
-GITHUB_REPOS = {
-    "gecko": GECKO_GITHUB,
-    "blink": "chromium/chromium",
-    "chromium": "chromium/chromium",
-    "webkit": "WebKit/WebKit",
-}
 
 
 def github_api(path: str, params: dict[str, str]) -> object:
@@ -561,8 +574,10 @@ def commit_search(
         "search/commits",
         {"q": q, "sort": "committer-date", "order": order, "per_page": str(n)},
     )
+    if data.get("incomplete_results"):
+        mark_partial("GitHub returned incomplete commit results")
     rows = []
-    for it in data.get("items", []):
+    for it in data["items"]:
         c = it["commit"]
         rows.append(
             commit_row(
@@ -599,10 +614,26 @@ def path_history(engine: str, path: str, since: str, n: int) -> list[Row]:
                 )
             )
         return rows
-    params = {"path": path, "per_page": str(n)}
+    params = {"path": path, "per_page": str(min(100, n))}
     if since:
         params["since"] = f"{since}T00:00:00Z"
-    data = github_api(f"repos/{GITHUB_REPOS[engine]}/commits", params)
+    data = []
+    for page in range(1, (n + 99) // 100 + 1):
+        try:
+            entries = github_api(
+                f"repos/{GITHUB_REPOS[engine]}/commits", {**params, "page": str(page)}
+            )
+            if not isinstance(entries, list):
+                raise ValueError("Expected a list of commits")
+        except BACKEND_ERRORS:
+            if not data:
+                raise
+            mark_partial("History interrupted after a partial page set")
+            break
+        data.extend(entries)
+        if len(entries) < 100:
+            break
+    data = data[:n]
     return [
         commit_row(
             engine,
@@ -621,12 +652,24 @@ def news_engine(backend: Backend, term: str, since: str, limit: int) -> EngineRe
     engine, user_path = backend.engine, backend.user_path
     res = EngineResult(engine)
     if user_path:
-        rows = backend.history(user_path, since, 100)
+        local = "local" in backend.capabilities
+        term_filter = term if term != "*" else ""
+        cap = max(100, limit + 1) if local else 100
+        if not local and term_filter and engine in ("gecko", "webkit"):
+            cap = 300
+        rows = backend.history(user_path, since, cap, term_filter)
+        scanned = len(rows)
+        res.data.update(scanned=scanned, since=since, scope=user_path)
+        if scanned >= cap:
+            res.incomplete(
+                f"History limited to {scanned} commits, older matches may exist"
+            )
         if term != "*":
             rows = [r for r in rows if term.lower() in r.text.lower()]
         res.rows = rows[:limit]
-        count = f"{len(rows)}+" if len(rows) >= 100 else str(len(rows))
-        res.summary = f"{count} commits in {user_path.strip('/')}/" + (
+        count = f"at least {len(rows)}" if scanned >= cap else str(len(rows))
+        label = "commit" if count == "1" else "commits"
+        res.summary = f"{count} {label} in {user_path.strip('/')}" + (
             f" mentioning {term!r}" if term != "*" else ""
         )
         return res
@@ -673,100 +716,126 @@ def _fetch_lines(engine: str, path: str) -> list[str]:
 
 
 def idl_engine(engine: str, name: str, backend: Backend | None = None) -> EngineResult:
-    res = EngineResult(engine)
-    regex = IDL_DEF.format(name=name)
     backend = backend or RemoteBackend(engine)
-    if isinstance(backend, LocalBackend):
-        ext = ".webidl" if engine == "gecko" else ".idl"
-        matches = backend.matches(Query(regex, "regex", True), 30, suffix=ext)
-        hits = [(r.path, r.line) for r in matches.rows]
-    elif engine in ("gecko", "webkit"):
-        tree = GECKO_TREE if engine == "gecko" else WEBKIT_TREE
-        ext = ".webidl" if engine == "gecko" else ".idl"
-        data = searchfox_search(regex, tree=tree, regexp=True, case=True, path=ext)
-        if data.get("*timedout*"):
-            res.data["partial"] = True
-        hits = [
-            (r.path, r.line) for r in searchfox_rows(data, engine=engine, tree=tree)
-        ]
-    else:
-        scope = _scope("third_party/blink") if engine == "blink" else ""
-        hits = []
-        for page in chromium.search_all(
-            f"{scope}case:yes file:\\.idl$ {regex}", limit=30, context_lines=1
-        ):
-            for f in page.files:
-                for sn in f.snippets:
-                    hits += [(f.path, ln.line_number) for ln in sn.lines if ln.ranges]
-    members: list[str] = []
-    if len(hits) >= 30:
-        res.data["partial"] = True
-    for path, line in dict.fromkeys(hits):
-        spec = _is_spec_copy(path)
-        if spec:
-            if isinstance(backend, LocalBackend):
-                res.data["local_spec"] = (
-                    path,
-                    idl_members(idl_block(backend.read(path), line)),
-                )
-            else:
-                res.data.setdefault("spec", (path, line))
-            continue
-        if is_vendored(path):
-            continue
-        if len(res.rows) >= 4:
-            res.data["partial"] = True
-            continue
-        block = idl_block(backend.read(path), line)
-        if not re.search(r"}\s*;", block):
-            res.data["partial"] = True
-        found = idl_members(block)
-        members += [m for m in found if m not in members]
-        url = (
-            f"{SEARCHFOX}/{GECKO_TREE}/source/{path}#{line}"
-            if engine == "gecko"
-            else webkit.line_url(path, line, "", "searchfox")
-            if engine == "webkit"
-            else chromium.line_url(path, line)
-        )
-        header = block.split("{", 1)[0].strip().splitlines()[-1] if block else ""
-        res.rows.append(
-            Row(
-                engine=engine,
-                path=path,
-                line=line,
-                text=header,
-                url=url,
-                source="searchfox" if engine in ("gecko", "webkit") else "grimoire",
-                kind="idl",
-                extra={"members": found},
+    res = EngineResult(engine)
+    hits = backend.idl_hits(name, 150)
+    if hits.error:
+        raise RuntimeError(hits.error)
+    res.notes.extend(hits.notes)
+    if hits.data.get("spec_partial"):
+        res.data["spec_partial"] = True
+    if len(hits.rows) >= 150 or hits.data.get("partial"):
+        res.incomplete("Partial IDL search")
+        res.data["spec_partial"] = True
+    # Indexes and raw files may be on different revisions. Re-locate declarations
+    # by name in each fetched file instead of trusting a stale search line number.
+    pattern = re.compile(IDL_DEF.format(name=name))
+    paths = {}
+    for row in hits.rows:
+        if _is_spec_copy(row.path) or not is_vendored(row.path):
+            paths[row.path] = (
+                paths.get(row.path, False) or "partial interface" not in row.text
             )
+
+    for spec in (False, True):
+        candidates = [p for p in paths if _is_spec_copy(p) == spec]
+        if not candidates:
+            continue
+        candidates.sort(key=lambda p: (not paths[p], len(p), p))
+        # Bound remote work independently for the implementation and spec.
+        selected = candidates if "local" in backend.capabilities else candidates[:24]
+        incomplete = len(candidates) > len(selected)
+
+        def read(path):
+            try:
+                return backend.read(path)
+            except BACKEND_ERRORS:
+                return None
+
+        if len(selected) > 1 and "local" not in backend.capabilities:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                files = list(pool.map(read, selected))
+        else:
+            files = [read(p) for p in selected]
+        sources = []
+        members = []
+        base = False
+        for path, lines in zip(selected, files, strict=True):
+            declarations = [
+                (i, s) for i, s in enumerate(lines or [], 1) if pattern.match(s)
+            ]
+            if not declarations:
+                incomplete = True
+                continue
+            sources.append(path)
+            for line, header in declarations:
+                block = idl_block(lines, line)
+                if not block.endswith(";"):
+                    incomplete = True
+                    continue
+                base |= not bool(re.search(r"\bpartial\s+interface\b", header))
+                found = idl_members(block)
+                members.extend(m for m in found if m not in members)
+                if spec:
+                    continue
+                url = (
+                    f"{SEARCHFOX}/{GECKO_TREE}/source/{path}#{line}"
+                    if engine == "gecko"
+                    else webkit.line_url(path, line, "", "searchfox")
+                    if engine == "webkit"
+                    else chromium.line_url(path, line)
+                )
+                res.rows.append(
+                    Row(
+                        engine,
+                        path,
+                        line,
+                        header.split("{", 1)[0].strip(),
+                        url,
+                        "searchfox" if engine in ("gecko", "webkit") else "grimoire",
+                        "idl",
+                        extra={"members": found},
+                    )
+                )
+        if spec:
+            res.data.update(
+                spec_paths=sources,
+                spec_members=members,
+                spec_partial=incomplete
+                or not base
+                or res.data.get("spec_partial", False),
+            )
+            if res.data["spec_partial"]:
+                res.notes.append("Partial specification coverage")
+        else:
+            res.data["members"] = members
+            res.data["files"] = len(sources)
+            if incomplete or not base:
+                res.incomplete("Partial IDL coverage")
+    res.rows.sort(key=lambda r: "partial interface" in r.text)
+    if res.rows:
+        res.summary = (
+            f"{len(res.data['members'])} members in {res.data['files']} file(s)"
+            f" across {len(res.rows)} declarations"
         )
-    if res.rows and all("partial interface" in r.text for r in res.rows):
-        res.data["partial"] = True
-    if res.data.get("partial"):
-        res.notes.append("Partial IDL coverage")
-    res.data["members"] = members
-    res.summary = (
-        f"{len(members)} members in {len(res.rows)} file(s)"
-        if res.rows
-        else f"no interface {name} in this engine's IDL"
-    )
+    elif paths and any(not _is_spec_copy(p) for p in paths):
+        res.error = "Could not verify the indexed interface declarations"
+    else:
+        res.summary = f"no interface {name} found in the inspected IDL"
     return res
 
 
 def spec_members(results: list[EngineResult]) -> tuple[str, list[str]]:
-    for res in results:
-        if "local_spec" in res.data:
-            return res.data["local_spec"]
-        if "spec" in res.data:
-            path, line = res.data["spec"]
-            try:
-                block = idl_block(_fetch_lines(res.engine, path), line)
-            except BACKEND_ERRORS:
-                continue
-            return path, idl_members(block)
-    return "", []
+    # Keep a single checkout as reference. Mixing revisions can invent an API.
+    choices = [r for r in results if r.data.get("spec_paths")]
+    if not choices:
+        return "", []
+    best = max(
+        choices,
+        key=lambda r: (not r.data.get("spec_partial"), len(r.data["spec_paths"])),
+    )
+    best.data["reference"] = True
+    return best.data["spec_paths"][0], best.data["spec_members"]
 
 
 # ---------------------------------------------------------------------------
@@ -774,13 +843,13 @@ def spec_members(results: list[EngineResult]) -> tuple[str, list[str]]:
 # ---------------------------------------------------------------------------
 
 
-def wpt_gecko(test: str) -> EngineResult:
+def wpt_gecko(test: str, backend: Backend | None = None) -> EngineResult:
     res = EngineResult("gecko")
     meta = f"testing/web-platform/meta/{test}.ini"
     try:
-        lines = gecko_cat(meta, None)
+        lines = backend.read(meta) if backend else gecko_cat(meta, None)
     except RemoteFileNotFound:
-        res.summary = "no metadata file: expected to pass"
+        res.summary = "no metadata file found"
         return res
     subtest = test.rsplit("/", 1)[-1]
     flagged: dict[str, int] = {}
@@ -915,6 +984,54 @@ def wpt_webkit(test: str, limit: int) -> EngineResult:
     return res
 
 
+def local_wpt(backend: Backend, raw: str, limit: int) -> EngineResult:
+    engine = backend.engine
+    test = wpt_test_path(raw)
+    path = WPT_ROOTS[engine] + test
+    try:
+        backend.read(path)
+    except RemoteFileNotFound:
+        return EngineResult(engine, summary="test not found in the checkout")
+    if engine == "gecko":
+        return wpt_gecko(test, backend)
+    root = "LayoutTests" if engine == "webkit" else "third_party/blink/web_tests"
+    relative = path.removeprefix(root + "/")
+    res = EngineResult(engine)
+    baseline = _wpt_base(path) + "-expected.txt"
+    try:
+        fails, passes = _count_baseline(backend.read(baseline))
+        res.rows.append(
+            Row(
+                engine,
+                baseline,
+                0,
+                f"{fails} failing, {passes} passing subtests",
+                "",
+                "local",
+                "baseline",
+            )
+        )
+    except RemoteFileNotFound:
+        pass
+    for name in ("TestExpectations", "NeverFixTests", "SlowTests"):
+        target = root + "/" + name
+        try:
+            lines = backend.read(target)
+        except RemoteFileNotFound:
+            continue
+        for number, line in enumerate(lines, 1):
+            if relative in line.partition("#")[0]:
+                res.rows.append(
+                    Row(
+                        engine, target, number, line.strip(), "", "local", "expectation"
+                    )
+                )
+    res.incomplete("Checked top-level expectations and the generic baseline only")
+    res.summary = f"{len(res.rows)} local expectation or baseline matches"
+    res.rows = res.rows[:limit]
+    return res
+
+
 def wpt_engine(engine: str, raw: str, limit: int) -> EngineResult:
     test = wpt_test_path(raw)
     try:
@@ -973,25 +1090,6 @@ def parse_engines(spec: str) -> list[str]:
     return out
 
 
-MODES = (
-    "bugs",
-    "timeline",
-    "owners",
-    "diff",
-    "interop",
-    "perf",
-    "defs",
-    "find",
-    "flag",
-    "news",
-    "history",
-    "idl",
-    "spec",
-    "wpt",
-    "brief",
-)
-
-
 @dataclass(frozen=True)
 class RemoteBackend:
     engine: str
@@ -1031,38 +1129,90 @@ class RemoteBackend:
             ]
         return chromium.fetch_directory(path, ref or "refs/heads/main")
 
-    def history(self, path: str, since: str, limit: int) -> list[Row]:
+    def idl_hits(self, name: str, limit: int) -> EngineResult:
+        regex = IDL_DEF.format(name=name)
+        prefix = self.path.strip("/")
+        res = EngineResult(self.engine)
+        if self.engine in ("gecko", "webkit"):
+            tree = GECKO_TREE if self.engine == "gecko" else WEBKIT_TREE
+            filters = [prefix or (".webidl" if self.engine == "gecko" else ".idl")]
+            if self.engine == "gecko" and not prefix:
+                filters.append(WPT_ROOTS["gecko"] + "interfaces/")
+            for path in filters:
+                try:
+                    data = searchfox_search(
+                        regex, tree=tree, regexp=True, case=True, path=path
+                    )
+                except BACKEND_ERRORS:
+                    if len(filters) == 1 or path == filters[0]:
+                        raise
+                    res.data["spec_partial"] = True
+                    res.notes.append("Specification lookup unavailable")
+                    continue
+                if data.get("*timedout*"):
+                    res.incomplete("Searchfox timed out")
+                res.rows.extend(searchfox_rows(data, engine=self.engine, tree=tree))
+        else:
+            for page in chromium.search_all(
+                f"{_scope(prefix)}case:yes file:\\.idl$ {regex}",
+                limit=limit,
+                context_lines=1,
+            ):
+                for f in page.files:
+                    for sn in f.snippets:
+                        res.rows.extend(
+                            Row(
+                                self.engine,
+                                f.path,
+                                ln.line_number,
+                                ln.line_text,
+                                "",
+                                "grimoire",
+                            )
+                            for ln in sn.lines
+                            if ln.ranges
+                        )
+        res.rows = [
+            r
+            for r in res.rows
+            if r.path.endswith((".idl", ".webidl"))
+            and (not prefix or r.path.startswith(prefix + "/"))
+        ]
+        return res
+
+    def history(self, path: str, since: str, limit: int, term: str = "") -> list[Row]:
         return path_history(self.engine, path, since, limit)
 
 
 def execute_mode(backend: Backend, request: Request) -> EngineResult:
-    try:
-        if isinstance(backend, LocalBackend):
-            backend.resolve(backend.path)
-            return backend.annotate(_execute(backend, request))
-        if request.mode == "timeline":
-            return timeline(
-                backend.engine, request.raw, request.limit, Cache(request.cache)
-            )
-        if request.mode == "bugs":
-            return bugs(
-                backend.engine,
-                request.raw,
-                request.since,
-                request.limit,
-                Cache(request.cache),
-            )
-        if not request.cache or not public_only():
-            return _execute(backend, request)
-        return cached_compare(backend, request)
-    except BACKEND_ERRORS as exc:
-        return EngineResult(backend.engine, error=str(exc) or type(exc).__name__)
+    return guarded(backend.engine, lambda: _dispatch(backend, request))
+
+
+def _dispatch(backend: Backend, request: Request) -> EngineResult:
+    if "local" in backend.capabilities:
+        backend.resolve(backend.path)
+        return backend.annotate(_execute(backend, request))
+    if request.mode == "timeline":
+        return timeline(
+            backend.engine, request.raw, request.limit, Cache(request.cache)
+        )
+    if request.mode == "bugs":
+        return bugs(
+            backend.engine,
+            request.raw,
+            request.since,
+            request.limit,
+            Cache(request.cache),
+        )
+    if not request.cache or not public_only():
+        return _execute(backend, request)
+    return cached_compare(backend, request)
 
 
 def cached_compare(backend: Backend, request: Request) -> EngineResult:
     cache = Cache(True)
     key = [
-        "compare-v1",
+        "compare-v2",
         backend.engine,
         backend.path,
         backend.user_path,
@@ -1082,14 +1232,20 @@ def cached_compare(backend: Backend, request: Request) -> EngineResult:
             return result
         except (TypeError, KeyError, AttributeError):
             pass
-    result = _execute(backend, request)
+    result = guarded(backend.engine, lambda: _execute(backend, request))
+    # Older third-party adapters can still supply only a free-form warning.
     partial = any(
         re.search(
             "partial|unavailable|timed out|incomplete|failed|limit hit", note, re.I
         )
         for note in result.notes
     )
-    if result.error is None and not result.data.get("partial") and not partial:
+    if (
+        result.error is None
+        and not result.data.get("partial")
+        and not result.data.get("spec_partial")
+        and not partial
+    ):
         cache.put(
             key, asdict(result), DATA_TTL if request.mode == "flag" else SEARCH_TTL
         )
@@ -1104,7 +1260,7 @@ def _execute(backend: Backend, request: Request) -> EngineResult:
     if mode == "owners":
         return run_engine(partial(owners, backend, raw, limit), e, limit, True)
     if mode == "diff":
-        idl = run_engine(partial(idl_engine, e, raw, backend), e, 4, True)
+        idl = run_engine(partial(idl_engine, e, raw, backend), e, limit, True)
         flags = run_engine(partial(_flag_rows, e, raw, limit, backend), e, limit, True)
         return cross_engine_diff.combine(idl, flags, limit)
     if mode == "perf":
@@ -1115,13 +1271,9 @@ def _execute(backend: Backend, request: Request) -> EngineResult:
         return backend.find(raw, limit, request.show_all)
     if mode == "flag":
         return run_engine(partial(_flag_rows, e, raw, limit, backend), e, limit, True)
-    if isinstance(backend, LocalBackend) and mode in (
-        "news",
-        "history",
-        "wpt",
-        "bugs",
-        "timeline",
-    ):
+    if "local" in backend.capabilities and mode == "wpt":
+        return run_engine(partial(local_wpt, backend, raw, limit), e, limit, True)
+    if "local" in backend.capabilities and mode in ONLINE_ONLY | {"news"}:
         if mode == "news" and backend.user_path:
             return news_engine(backend, raw, request.since, limit)
         if mode in ("news", "history"):
@@ -1152,6 +1304,7 @@ def cmd_compare(argv: list[str]) -> int:
     for m in MODES:
         p.add_argument(f"--{m}", action="store_true")
     p.add_argument("--since", default=None)
+    p.add_argument("--run-ids", nargs=3, type=positive_limit)
     p.add_argument("--all", action="store_true", dest="show_all")
     for e in (*ENGINES, "chromium"):
         p.add_argument(f"--{e}-path", default=None)
@@ -1168,6 +1321,8 @@ def cmd_compare(argv: list[str]) -> int:
         )
         return 1
     mode = chosen[0] if chosen else "search"
+    if opts.run_ids and mode != "interop":
+        p.error("--run-ids requires --interop")
     if opts.since and mode not in ("news", "bugs"):
         sys.stderr.write("Error: --since only applies to --news and --bugs\n")
         return 1
@@ -1197,7 +1352,9 @@ def cmd_compare(argv: list[str]) -> int:
         else:
             backends.append(RemoteBackend(e, paths[e], user_paths[e]))
 
-    request = Request(mode, raw, q, limit, show_all, since, opts.cache)
+    request = Request(
+        mode, raw, q, limit, show_all, since, opts.cache, tuple(opts.run_ids or ())
+    )
     report = research(backends, request)
     if opts.json:
         write_json(report.as_dict())
@@ -1237,8 +1394,12 @@ def research(backends: list[Backend], request: Request) -> Report:
         )
 
     if mode == "interop":
-        remote = [b.engine for b in backends if not isinstance(b, LocalBackend)]
-        online = interop(remote, raw, limit, Cache(request.cache)) if remote else []
+        remote = [b.engine for b in backends if "local" not in b.capabilities]
+        online = (
+            interop(remote, raw, limit, Cache(request.cache), request.run_ids)
+            if remote
+            else []
+        )
         by_engine = {r.engine: r for r in online}
         results = [
             by_engine.get(e, EngineResult(e, error="--interop needs online WPT runs"))
@@ -1269,6 +1430,12 @@ def serve(argv: list[str]) -> int:
     )
     for engine in (*ENGINES, "chromium"):
         parser.add_argument(f"--{engine}-root")
+    parser.add_argument(
+        "--local-only", action="store_true", help="Disable remote tools and requests"
+    )
+    parser.add_argument(
+        "--timeout", type=positive_limit, default=120, help="Tool deadline in seconds"
+    )
     args = parser.parse_args(argv)
     roots = {}
     for e in (*ENGINES, "chromium"):
@@ -1278,17 +1445,23 @@ def serve(argv: list[str]) -> int:
                 roots[e] = str(LocalBackend(e, root).base)
             except BACKEND_ERRORS as exc:
                 parser.error(str(exc))
-    return cmd_mcp([], partial(tool_result, roots))
+    return cmd_mcp(
+        [],
+        partial(tool_result, roots),
+        local_only=args.local_only,
+        timeout=args.timeout,
+    )
 
 
 def tool_result(roots: dict[str, str], name: str, args: dict) -> dict:
     local = args["source"] == "local"
 
     def backend(e: str) -> Backend:
-        path = DEFAULT_PATHS.get(e, "")
+        user_path = args.get("paths", {}).get(e)
+        path = user_path or DEFAULT_PATHS.get(e, "")
         if local:
-            return LocalBackend(e, roots.get(e), path)
-        return RemoteBackend(e, path)
+            return LocalBackend(e, roots.get(e), path, user_path)
+        return RemoteBackend(e, path, user_path)
 
     if name == "doctor":
         return doctor_report([backend(e) for e in ENGINES], None)
@@ -1296,7 +1469,9 @@ def tool_result(roots: dict[str, str], name: str, args: dict) -> dict:
         engine, path = args["engine"], args["path"]
         source = backend(engine)
         chromium.take_fallback_notes()
-        lines = source.read(path)
+        lines = source.read(path, args.get("ref"))
+        start = args.get("start_line", 1)
+        lines = lines[start - 1 : args.get("end_line")]
         content = "\n".join(lines)
         if len(content) > 1_000_000:
             raise ValueError("file too large")
@@ -1306,8 +1481,11 @@ def tool_result(roots: dict[str, str], name: str, args: dict) -> dict:
             path=path,
             source=args["source"],
             content=content,
+            start_line=start,
+            end_line=start + len(lines) - 1,
+            ref=args.get("ref"),
             notes=chromium.take_fallback_notes(),
-            revision=source.revision if isinstance(source, LocalBackend) else None,
+            revision=source.revision if "local" in source.capabilities else None,
         )
     mode = args.get("mode", "search") if name == "compare" else name
     raw = args["query"].strip()
@@ -1316,7 +1494,15 @@ def tool_result(roots: dict[str, str], name: str, args: dict) -> dict:
         raise ValueError("use a literal local search in MCP")
     report = research(
         [backend(e) for e in args.get("engines", ENGINES)],
-        Request(mode, raw, query, args.get("limit", 10), False),
+        Request(
+            mode,
+            raw,
+            query,
+            args.get("limit", 10),
+            args.get("include_vendored", False),
+            parse_since(args.get("since")),
+            run_ids=tuple(args.get("run_ids", [])),
+        ),
     )
     return report.as_dict()
 
@@ -1523,6 +1709,7 @@ Modes:
                            spec's IDL (from WPT) as a reference column
   --spec <url>             Code that cites a spec section (host + #fragment)
   --interop <path>         Observed results from aligned wpt.fyi runs
+  --run-ids ID ID ID       Repeat an interop comparison with three specific runs
   --wpt <test>             Each engine's expectations for a WPT test: Gecko
                            metadata, Blink and WebKit expectations and baselines.
                            Takes a test path, any engine's path, or a wpt.fyi URL.

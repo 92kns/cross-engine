@@ -12,6 +12,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from cross_engine_common import github_token
+
 SEARCH_TTL = 15 * 60
 DATA_TTL = 60 * 60
 IMMUTABLE_TTL = 7 * 24 * 60 * 60
@@ -167,11 +169,10 @@ def enabled() -> bool:
 
 def public_only() -> bool:
     # Custom endpoints and credential-bearing clients may return private data.
-    return not any(
+    return not github_token() and not any(
         os.getenv(k)
         for k in (
             "SRC_ACCESS_TOKEN",
-            "GITHUB_TOKEN",
             "CR_SEARCH_API_KEY",
             "SRC_ENDPOINT",
             "CROSS_ENGINE_SEARCHFOX",

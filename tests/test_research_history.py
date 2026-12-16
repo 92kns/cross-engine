@@ -93,7 +93,8 @@ class ResearchTests(unittest.TestCase):
         self.fetch.return_value = {
             "items": [
                 commit(
-                    "Subject\ncrbug.com/123\nBug: 123, chromium:456, v8:888\nFixed: 789"
+                    "ResizeObserver subject\ncrbug.com/123\n"
+                    "Bug: 123, chromium:456, v8:888\nFixed: 789"
                 )
             ]
         }

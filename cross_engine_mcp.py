@@ -3,33 +3,26 @@
 import argparse
 import json
 import math
+import multiprocessing
+import os
 import re
+import signal
 import sys
+import threading
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+
+from cross_engine_common import ENGINES, ONLINE_ONLY, VERSION
+from cross_engine_common import MODES as COMPARE_MODES
 
 PROTOCOL = "2025-06-18"
 MAX_LINE = 65536
 MAX_TEXT = 2048
-ENGINES = ("gecko", "blink", "chromium", "webkit")
-MODES = (
-    "search",
-    "find",
-    "defs",
-    "flag",
-    "idl",
-    "spec",
-    "wpt",
-    "news",
-    "history",
-    "brief",
-    "owners",
-    "diff",
-    "perf",
-    "interop",
-    "bugs",
-    "timeline",
-)
+MODES = ("search", *COMPARE_MODES)
+MAX_REPLY = 3 * 1024 * 1024
+MAX_EXCERPT = 600
 DESCRIPTIONS = {
     "compare": "Compare engine evidence in the selected mode (default search).",
     "search": "Search browser engine source code.",
@@ -44,8 +37,15 @@ DESCRIPTIONS = {
 Execute = Callable[[str, dict], dict]
 
 
-def _tool(name: str) -> dict:
-    source = {"type": "string", "enum": ["local", "remote"]}
+def _tool(name: str, local_only=False) -> dict:
+    sources = (
+        ["local"]
+        if local_only
+        else ["remote"]
+        if name in ONLINE_ONLY
+        else ["local", "remote"]
+    )
+    source = {"type": "string", "enum": sources}
     text = {"type": "string", "minLength": 1, "maxLength": MAX_TEXT}
     engine = {"type": "string", "enum": list(ENGINES)}
     if name == "doctor":
@@ -54,6 +54,10 @@ def _tool(name: str) -> dict:
     elif name == "read_file":
         properties = {"source": source, "engine": engine, "path": text}
         required = list(properties)
+        properties["start_line"] = {"type": "integer", "minimum": 1}
+        properties["end_line"] = {"type": "integer", "minimum": 1}
+        if not local_only:
+            properties["ref"] = text
     else:
         properties = {
             "source": source,
@@ -67,8 +71,29 @@ def _tool(name: str) -> dict:
             },
             "limit": {"type": "integer", "minimum": 1, "maximum": 50},
         }
+        if name in ("compare", "search", "perf", "owners"):
+            properties["paths"] = {
+                "type": "object",
+                "properties": dict.fromkeys(ENGINES, text),
+                "additionalProperties": False,
+            }
+        if name in ("compare", "search"):
+            properties["include_vendored"] = {"type": "boolean"}
+        if name in ("compare", "interop") and not local_only:
+            properties["run_ids"] = {
+                "type": "array",
+                "minItems": 3,
+                "maxItems": 3,
+                "uniqueItems": True,
+                "items": {"type": "integer", "minimum": 1},
+            }
+        if name in ("compare", "bugs"):
+            properties["since"] = text
         if name == "compare":
-            properties["mode"] = {"type": "string", "enum": list(MODES)}
+            properties["mode"] = {
+                "type": "string",
+                "enum": [m for m in MODES if not local_only or m not in ONLINE_ONLY],
+            }
         required = ["query", "source"]
     return {
         "name": name,
@@ -105,16 +130,40 @@ def _text(value):
     )
 
 
-def _validate(name, arguments):
-    _require(isinstance(name, str) and name in TOOLS, "Unknown tool")
-    schema = TOOLS[name]["inputSchema"]
+def _validate(name, arguments, tools=TOOLS):
+    _require(isinstance(name, str) and name in tools, "Unknown tool")
+    schema = tools[name]["inputSchema"]
     _require(
         isinstance(arguments, dict)
         and set(schema["required"]) <= arguments.keys() <= schema["properties"].keys()
     )
     for key, value in arguments.items():
         spec = schema["properties"][key]
-        if key == "limit":
+        if key == "run_ids":
+            _require(
+                isinstance(value, list)
+                and len(value) == 3
+                and all(type(i) is int and i > 0 for i in value)
+                and len(set(value)) == 3
+                and arguments.get("mode", name) == "interop"
+            )
+        elif key == "paths":
+            _require(isinstance(value, dict) and value.keys() <= set(ENGINES))
+            for path in value.values():
+                _require(
+                    _text(path)
+                    and not re.search(r"[:\\%]", path)
+                    and not {"", ".", "..", ".git", ".hg", ".svn"}.intersection(
+                        path.lower().split("/")
+                    )
+                )
+        elif key == "include_vendored":
+            _require(type(value) is bool)
+        elif key in ("start_line", "end_line"):
+            _require(type(value) is int and value >= 1)
+        elif key in ("ref", "since"):
+            _require(_text(value) and not value.startswith("-"))
+        elif key == "limit":
             _require(type(value) is int and 1 <= value <= 50)
         elif key == "engines":
             _require(
@@ -136,6 +185,80 @@ def _validate(name, arguments):
         else:
             _require(value in spec["enum"])
 
+    mode = arguments.get("mode", name)
+    if "since" in arguments:
+        _require(mode in ("bugs", "news"))
+    if "paths" in arguments:
+        _require(arguments["paths"].keys() <= set(arguments.get("engines", ENGINES)))
+        _require(
+            mode
+            in (
+                "compare",
+                "search",
+                "defs",
+                "find",
+                "spec",
+                "perf",
+                "news",
+                "owners",
+                "idl",
+                "diff",
+                "brief",
+            )
+        )
+    if "ref" in arguments:
+        _require(
+            arguments["source"] == "remote"
+            and re.fullmatch(r"[\w./-]+", arguments["ref"])
+            and ".." not in arguments["ref"]
+        )
+    _require(arguments.get("end_line", sys.maxsize) >= arguments.get("start_line", 1))
+
+
+def _public(data):
+    """Redact service diagnostics after nested jobs have converted errors to data."""
+    if isinstance(data, list):
+        return [_public(v) for v in data]
+    if not isinstance(data, dict):
+        return data
+    out = {}
+    for k, v in data.items():
+        if k == "errors" and isinstance(v, dict) and "query" in data:
+            out[k] = dict.fromkeys(v, "Engine unavailable or request unsupported")
+        elif k == "error" and isinstance(v, str) and v:
+            out[k] = "Engine unavailable or request unsupported"
+        elif k == "notes" and isinstance(v, list):
+            out[k] = [
+                "Incomplete evidence"
+                if re.search(
+                    r"(?i)failed|unavailable|error|denied|errno|traceback|timed out"
+                    r"|[a-z]:\\|(?:^|\s)/|partial search:|^GitHub |^web-features: ",
+                    n,
+                )
+                else n
+                for n in v
+            ]
+        elif k == "notes" and isinstance(v, dict):
+            out[k] = {
+                engine: _public({"notes": notes})["notes"]
+                for engine, notes in v.items()
+            }
+        elif (
+            k == "text"
+            and "path" in data
+            and isinstance(v, str)
+            and len(v) > MAX_EXCERPT
+        ):
+            out[k] = v[:MAX_EXCERPT] + "…"
+            out["truncated"] = True
+        else:
+            out[k] = _public(v)
+    return out
+
+
+def _failure(message):
+    return {"isError": True, "content": [{"type": "text", "text": message}]}
+
 
 def _call(params, execute):
     _require(params.keys() <= {"name", "arguments", "_meta"})
@@ -145,7 +268,7 @@ def _call(params, execute):
     try:
         # Even accidental prints from a backend must stay off the protocol stream.
         with redirect_stdout(sys.stderr):
-            data = execute(name, args)
+            data = _public(execute(name, args))
         if not isinstance(data, dict):
             raise ValueError("expected a structured tool result")
         text = json.dumps(data, allow_nan=False)
@@ -155,11 +278,22 @@ def _call(params, execute):
             "isError": True,
             "content": [{"type": "text", "text": "Tool execution failed"}],
         }
-    return {"content": [{"type": "text", "text": text}], "structuredContent": data}
+    reply = {"content": [{"type": "text", "text": text}], "structuredContent": data}
+    if len(json.dumps(reply)) > MAX_REPLY:
+        return _failure("Response too large. Narrow the query or request fewer lines.")
+    if data.get("errors") and not data.get("results"):
+        reply["isError"] = True
+    return reply
 
 
 class _Session:
-    def __init__(self, execute: Execute):
+    def __init__(self, execute: Execute, local_only=False, worker=None):
+        self.tools = (
+            {n: _tool(n, True) for n in TOOLS if n not in ONLINE_ONLY | {"doctor"}}
+            if local_only
+            else TOOLS
+        )
+        self.worker = worker
         self.execute = execute
         self.state = "new"
 
@@ -187,6 +321,12 @@ class _Session:
                 and isinstance(params.get("_meta", {}), dict)
             ):
                 self.state = "ready"
+            if (
+                method == "notifications/cancelled"
+                and self.worker
+                and isinstance(params, dict)
+            ):
+                self.worker.cancel(params.get("requestId"))
             return None
         _require(isinstance(params, dict) and isinstance(params.get("_meta", {}), dict))
         if method == "ping":
@@ -209,14 +349,19 @@ class _Session:
             return {
                 "protocolVersion": PROTOCOL,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "cross-engine", "version": "0.3.0"},
+                "serverInfo": {"name": "cross-engine", "version": VERSION},
             }
         if self.state != "ready":
             raise _RPCError(-32002, "Server not initialized")
         if method == "tools/list":
             _require(params.keys() <= {"_meta"})
-            return {"tools": list(TOOLS.values())}
+            return {"tools": list(self.tools.values())}
         if method == "tools/call":
+            _require(params.keys() <= {"name", "arguments", "_meta"})
+            _validate(params.get("name"), params.get("arguments"), self.tools)
+            if self.worker:
+                self.worker.submit(message["id"], params)
+                return None
             return _call(params, self.execute)
         raise _RPCError(-32601, "Method not found")
 
@@ -235,11 +380,97 @@ def _number(value):
     return number
 
 
-def cmd_mcp(argv: list[str], execute: Execute) -> int:
+def _child(pipe, execute, params):
+    if os.name == "posix":
+        os.setsid()
+    with pipe:
+        pipe.send(_call(params, execute))
+
+
+class _Workers:
+    """Bound outstanding work and isolate blocking provider calls from stdin."""
+
+    def __init__(self, execute, timeout):
+        self.execute = execute
+        self.timeout = timeout
+        self.pool = ThreadPoolExecutor(max_workers=2)
+        self.pending = {}
+        self.lock = threading.Lock()
+
+    def cancel(self, ident):
+        if type(ident) in (str, int):
+            with self.lock:
+                if event := self.pending.get(ident):
+                    event.set()
+
+    def submit(self, ident, params):
+        with self.lock:
+            if ident in self.pending or len(self.pending) >= 8:
+                raise _RPCError(-32000, "Server busy or duplicate request")
+            event = threading.Event()
+            self.pending[ident] = event
+        self.pool.submit(
+            self.run, ident, params, event, time.monotonic() + self.timeout
+        )
+
+    def run(self, ident, params, event, deadline):
+        result = _failure("Tool execution failed")
+        try:
+            if event.is_set() or time.monotonic() >= deadline:
+                result = _failure("Cancelled or timed out")
+                return
+            ctx = multiprocessing.get_context("spawn")
+            reader, writer = ctx.Pipe(duplex=False)
+            with reader, writer:
+                proc = ctx.Process(target=_child, args=(writer, self.execute, params))
+                proc.start()
+                writer.close()
+                try:
+                    while not reader.poll(0.05):
+                        if event.is_set() or time.monotonic() >= deadline:
+                            result = _failure("Cancelled or timed out")
+                            break
+                    else:
+                        result = reader.recv()
+                finally:
+                    proc.join(0.1)
+                    if proc.is_alive():
+                        if os.name == "posix" and os.getpgid(proc.pid) == proc.pid:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                        proc.join()
+                    proc.close()
+        except (EOFError, OSError, ValueError):
+            pass
+        finally:
+            with self.lock:
+                self.pending.pop(ident, None)
+                if not event.is_set():
+                    _emit({"jsonrpc": "2.0", "id": ident, "result": result})
+
+
+_write_lock = threading.Lock()
+
+
+def _emit(reply):
+    with _write_lock:
+        print(json.dumps(reply, allow_nan=False), flush=True)
+
+
+def cmd_mcp(argv: list[str], execute: Execute, *, local_only=False, timeout=120) -> int:
     parser = argparse.ArgumentParser(prog="cross-engine mcp", description=__doc__)
     parser.parse_args(argv)
-    session = _Session(execute)
     stream = getattr(sys.stdin, "buffer", sys.stdin)
+    worker = _Workers(execute, timeout) if stream is not sys.stdin else None
+    try:
+        return _serve(stream, _Session(execute, local_only, worker))
+    finally:
+        if worker:
+            worker.pool.shutdown()
+
+
+def _serve(stream, session):
     while line := stream.readline(MAX_LINE + 1):
         reply = {"jsonrpc": "2.0", "id": None}
         try:
@@ -268,5 +499,5 @@ def cmd_mcp(argv: list[str], execute: Execute) -> int:
             reply["error"] = {"code": -32700, "message": "Parse error"}
         except _RPCError as exc:
             reply["error"] = exc.error
-        print(json.dumps(reply, allow_nan=False), flush=True)
+        _emit(reply)
     return 0

@@ -8,15 +8,9 @@ import re
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
-from cross_engine_common import RemoteFileNotFound
+from cross_engine_common import REPOS, RemoteFileNotFound
 from cross_engine_core import BACKEND_ERRORS, Backend, EngineResult, Query, Row
 
-REPOS = {
-    "gecko": "mozilla-firefox/firefox",
-    "webkit": "WebKit/WebKit",
-    "blink": "chromium/chromium",
-    "chromium": "chromium/chromium",
-}
 MAX_READS = 12
 
 
@@ -30,19 +24,29 @@ def _safe(path):
     )
 
 
-def _resolve(backend: Backend, raw: str) -> str:
+def _resolve(backend: Backend, raw: str) -> tuple[str, list[str]]:
     if not _safe(raw):
         raise ValueError("expected a feature or repository-relative path")
     if "/" in raw:
+        if (
+            getattr(backend, "user_path", None)
+            and isinstance(backend.user_path, str)
+            and not raw.startswith(backend.user_path.strip("/") + "/")
+        ):
+            raise ValueError("ownership target outside requested path")
         backend.read(raw)
-        return raw
+        return raw, []
     stem = PurePosixPath(raw).stem
     token = (
         re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", stem).lower()
         if backend.engine in ("blink", "chromium")
         else stem
     )
-    found = backend.find(token, 25, show_all=False)
+    compact = re.sub(r"[^a-z0-9]", "", stem.lower())
+    # A terminal acronym is often fused to its prefix (WebGPU -> webgpu).
+    variants = [token, compact]
+    if re.search("[A-Z]{2,}$", stem):
+        variants.reverse()
 
     def normalized(value):
         return re.sub("[^a-z0-9]", "", value.lower())
@@ -52,13 +56,14 @@ def _resolve(backend: Backend, raw: str) -> str:
         return (
             file.name != raw,
             normalized(file.stem) != normalized(stem),
+            "renderer/" not in path and backend.engine == "blink",
             file.suffix not in (".cpp", ".cc", ".rs", ".js", ".mm"),
             len(path),
             path,
         )
 
     def choose(rows):
-        return min(
+        return sorted(
             (
                 r.path
                 for r in rows
@@ -72,18 +77,26 @@ def _resolve(backend: Backend, raw: str) -> str:
                 )
             ),
             key=rank,
-            default=None,
         )
 
-    path = choose(found.rows)
-    if not path:
+    choices = []
+    if not compact:
+        raise ValueError("expected an implementation name")
+    for candidate in dict.fromkeys(variants):
+        if not candidate:
+            continue
+        found = backend.find(candidate, 50, show_all=False)
+        choices = choose(found.rows)
+        if choices:
+            break
+    if not choices:
         matches = backend.search(Query(stem, "term"), 25, show_all=False)
-        path = choose(matches.rows)
-        if not path:
+        choices = choose(matches.rows)
+        if not choices:
             raise RuntimeError(
                 matches.error or found.error or "no implementation file found"
             )
-    return path
+    return choices[0], list(dict.fromkeys(choices))[1:5]
 
 
 class _Evidence:
@@ -105,7 +118,7 @@ class _Evidence:
             except (RemoteFileNotFound, FileNotFoundError):
                 self.files[path] = None
             except BACKEND_ERRORS as exc:
-                self.result.notes.append(f"{path}: {exc}")
+                self.result.notes.append(f"{path} unavailable: {exc}")
                 self.result.data["partial"] = True
                 self.files[path] = None
         return self.files[path]
@@ -328,7 +341,13 @@ def _contributors(evidence, limit):
 
 
 def owners(backend: Backend, raw: str, limit: int) -> EngineResult:
-    evidence = _Evidence(backend, _resolve(backend, raw.strip()))
+    target, alternatives = _resolve(backend, raw.strip())
+    evidence = _Evidence(backend, target)
+    evidence.result.data.update(
+        selection="exact" if "/" in raw else "heuristic", alternatives=alternatives
+    )
+    if alternatives:
+        evidence.result.notes.append("Other candidates: " + ", ".join(alternatives))
     if backend.engine in ("blink", "chromium"):
         _chromium(evidence)
     else:

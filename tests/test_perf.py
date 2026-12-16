@@ -38,7 +38,9 @@ class Perf(unittest.TestCase):
             self.assertIn("unavailable", result.notes[0])
 
     def test_balance(self):
-        backend = Mock(engine="gecko", path="", user_path=None)
+        backend = Mock(
+            engine="gecko", path="", user_path=None, capabilities=frozenset()
+        )
         backend.scoped.return_value.search.return_value = EngineResult(
             "gecko",
             [

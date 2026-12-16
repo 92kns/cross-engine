@@ -38,6 +38,8 @@ def matrix(results: list[EngineResult], spec_path: str, spec: list[str]) -> dict
     }
     if spec_path:
         columns = {"spec": spec, **columns}
+        if any(r.data.get("reference") and r.data.get("spec_partial") for r in results):
+            incomplete.add("spec")
     names = sorted({member for members in columns.values() for member in members})
     rows = {}
     groups = {"common": [], "different": [], "uncertain": []}

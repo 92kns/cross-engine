@@ -130,9 +130,24 @@ def gecko_flags(lines: list[str], term: str) -> list[dict]:
                 cur["type"] = t.group(1)
             v = re.match(r"\s+value:\s*(.*)", line)
             if v:
-                cur["value"] = v.group(1).strip()
+                value = v.group(1).partition("#")[0].strip()
+                cur["value"] = value
                 cur["cond"] = list(conds)
+                cur.setdefault("branches", []).append(
+                    dict(
+                        value=value,
+                        conditions=list(conds),
+                        status=GECKO_VALUES.get(value, f"value {value}"),
+                    )
+                )
     for e in out:
+        if len(e.get("branches", [])) > 1:
+            e["value"] = "conditional"
+            e["status"] = ", ".join(
+                branch["status"] + " [" + " / ".join(branch["conditions"]) + "]"
+                for branch in e["branches"]
+            )
+            continue
         raw = e["value"]
         e["status"] = GECKO_VALUES.get(raw) or (f"value {raw}" if raw else "?")
         if e["cond"]:
@@ -222,7 +237,10 @@ def webkit_flags(lines: list[str], term: str) -> list[dict]:
 
 # `\S*\]` allows `] interface X` and `[Exposed=Window] interface X` on one line.
 # (Grimoire mishandles `(^|...)`, so keep the anchor outside the group.)
-IDL_DEF = r"^\s*(\S*\]\s*)?(partial\s+)?(callback\s+)?interface\s+(mixin\s+)?{name}\b"
+IDL_DEF = (
+    r"^\s*(\S*\]\s*)?(/\*sealed\*/\s*)?(partial\s+)?"
+    r"(callback\s+)?interface\s+(mixin\s+)?{name}\b"
+)
 
 
 def _is_spec_copy(path: str) -> bool:
@@ -270,12 +288,11 @@ def idl_members(block: str) -> list[str]:
 
 def idl_block(lines: list[str], start: int) -> str:
     """The interface block that starts at 1-based line `start`."""
-    out = []
-    for line in lines[start - 1 : start + 400]:
-        out.append(line)
-        if re.search(r"}\s*;", line):
-            break
-    return "\n".join(out)
+    # Ignore terminators in comments, preserve source text and line positions.
+    text = "\n".join(lines[start - 1 :])
+    cleaned = re.sub(r"//[^\n]*|/\*.*?\*/", lambda m: " " * len(m[0]), text, flags=re.S)
+    end = re.search(r"}\s*;", cleaned)
+    return text[: end.end()] if end else ""
 
 
 def _rx(text: str) -> str:

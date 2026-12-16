@@ -9,16 +9,11 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from cross_engine_cache import DATA_TTL, SEARCH_TTL, Cache
+from cross_engine_common import REPOS
 from cross_engine_core import BACKEND_ERRORS, EngineResult, Row
 
 FEATURES = "https://unpkg.com/web-features/data.json"
 GITHUB = "https://api.github.com/search/commits"
-REPOS = {
-    "gecko": "mozilla-firefox/firefox",
-    "blink": "chromium/chromium",
-    "chromium": "chromium/chromium",
-    "webkit": "WebKit/WebKit",
-}
 BROWSER = {
     "gecko": "firefox",
     "webkit": "safari",
@@ -29,7 +24,7 @@ BUGZILLA = {
     "gecko": "https://bugzilla.mozilla.org",
     "webkit": "https://bugs.webkit.org",
 }
-ERRORS = (*BACKEND_ERRORS, KeyError, TypeError, AttributeError)
+ERRORS = BACKEND_ERRORS
 _lock = Lock()
 _pending: dict[str, Future] = {}
 
@@ -55,7 +50,7 @@ def _fetch(url: str) -> dict:
 
 
 def _load(url: str, cache: Cache, result: EngineResult) -> dict:
-    key = ["history-v1", url]
+    key = ["history-v2", url]
     hit = cache.get(key)
     if hit:
         data, age = hit
@@ -79,6 +74,19 @@ def _load(url: str, cache: Cache, result: EngineResult) -> dict:
                 data.get("items" if url.startswith(GITHUB) else "bugs"), list
             ):
                 raise ValueError("invalid search results")
+            if url.startswith(GITHUB):
+                for item in data["items"]:
+                    if not (
+                        isinstance(item.get("html_url"), str)
+                        and isinstance(item.get("sha"), str)
+                        and isinstance(item["commit"]["message"], str)
+                        and isinstance(item["commit"]["committer"], dict)
+                    ):
+                        raise ValueError("invalid commit result")
+            elif url != FEATURES and any(
+                not isinstance(b, dict) or "id" not in b for b in data["bugs"]
+            ):
+                raise ValueError("invalid Bugzilla result")
             if not data.get("incomplete_results"):
                 cache.put(key, data, DATA_TTL if url == FEATURES else SEARCH_TTL)
             future.set_result(data)
@@ -190,11 +198,15 @@ def _default_enable(subject: str, raw: str) -> bool:
 
 
 def _milestone(result, raw, cache, enable):
-    commits = _commits(result, raw, cache, enable=enable, count=30 if enable else 1)
+    commits = _commits(result, raw, cache, enable=enable, count=30 if enable else 10)
     label = "default-enablement claim" if enable else "earliest returned GitHub mention"
     for item in commits:
         commit = item["commit"]
         subject = commit["message"].partition("\n")[0]
+        evidence = _evidence(commit["message"], raw)
+        if not evidence:
+            result.incomplete("Skipped an incidental commit mention")
+            continue
         if enable and not _default_enable(subject, raw):
             continue
         day = (commit["committer"].get("date") or "")[:10] or None
@@ -207,14 +219,14 @@ def _milestone(result, raw, cache, enable):
                 item["html_url"],
                 "github",
                 "enablement" if enable else "mention",
-                extra=dict(sha=item["sha"], date=day, subject=subject),
+                extra=dict(sha=item["sha"], date=day, subject=subject, **evidence),
             )
         )
         return
     result.notes.append(
         "No explicit default-enablement claim in the first 30 matches"
         if enable
-        else "No GitHub mention found"
+        else "No verified mention in the returned GitHub sample"
     )
 
 
@@ -253,6 +265,25 @@ def timeline(engine: str, raw: str, limit: int, cache: Cache) -> EngineResult:
     return result
 
 
+def _evidence(message: str, raw: str):
+    """Identify an actual mention, ignoring addresses and roll boilerplate."""
+    if re.match(r"(?i)^(?:\[[^\]]+\] )?(?:auto)?roll\s", message):
+        return None
+    for index, line in enumerate(message.splitlines()):
+        clean = re.sub(r"\S+@\S+|https?://\S+", "", line)
+        if re.match(
+            r"(?i)^(?:cc|reviewed-by|signed-off-by|bug|fixed|change-id):", clean
+        ):
+            continue
+        term = _normalize(raw)
+        if term and term in _normalize(clean):
+            return {
+                "match": "subject" if index == 0 else "body",
+                "excerpt": clean.strip()[:300],
+            }
+    return None
+
+
 def _issue_ids(message: str):
     yield from re.findall(
         r"(?:crbug\.com/(?:chromium/)?|issues\.chromium\.org/issues/|"
@@ -274,9 +305,14 @@ def _linked(result, raw, since, limit, cache):
     )
     result.data.update(partial=True, tracker=tracker)
     seen = set()
-    for item in _commits(result, raw, cache, since=since, newest=True, count=100):
+    commits = _commits(result, raw, cache, since=since, newest=True, count=100)
+    result.data["commits_checked"] = len(commits)
+    for item in commits:
         commit = item["commit"]
         day = (commit["committer"].get("date") or "")[:10] or None
+        evidence = _evidence(commit["message"], raw)
+        if not evidence:
+            continue
         for number in _issue_ids(commit["message"]):
             if number in seen:
                 continue
@@ -287,7 +323,8 @@ def _linked(result, raw, since, limit, cache):
                     result.engine,
                     f"crbug/{number}",
                     0,
-                    f"linked by commit {day or 'date unknown'}: {subject}",
+                    f"linked by commit {day or 'date unknown'} "
+                    f"({evidence['match']} match): {subject}",
                     f"https://crbug.com/{number}",
                     "github",
                     "issue",
@@ -298,6 +335,7 @@ def _linked(result, raw, since, limit, cache):
                         date=day,
                         date_kind="commit",
                         commit_url=item["html_url"],
+                        **evidence,
                         subject=subject,
                     ),
                 )

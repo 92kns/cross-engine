@@ -127,12 +127,17 @@ An empty search doesn’t establish that a test passes. A missing metadata file 
 
 #### --news, --history
 
-These use GitHub's commit search on `mozilla-firefox/firefox`, `chromium/chromium` and `WebKit/WebKit`. With `--<engine>-path`, `--news` lists commits in that directory instead, filtered to the term (`*` for all). Without a token, GitHub allows 10 searches a minute, and `--history` uses two per engine.
+These use GitHub's commit search on `mozilla-firefox/firefox`, `chromium/chromium` and `WebKit/WebKit`. With `--<engine>-path`, `--news` lists commits in that directory instead, filtered to the term (`*` for all). For a path with a search term, Gecko and WebKit check up to three pages
+of 100 commits each. Chromium checks up to 100. Local Git filters by message
+before the subject check. A full sample is marked partial. Without a token,
+GitHub allows 10 searches a minute, and `--history` uses two per engine.
 
 #### --json
 
 Comparison output follows [schema version 1](docs/compare.schema.json).
-Consumers should tolerate new optional fields. Single-engine commands keep their native output.
+Consumers should tolerate new optional fields. Check `errors`, `partial` and
+`notes` before drawing conclusions. A brief exits nonzero if every section fails.
+Single-engine commands keep their native output.
 
 ```json
 {
@@ -199,7 +204,9 @@ When source.chromium.org answers 401 (it has since late November 2026), chromium
 and index timestamp when the provider reports it. `doctor --json` returns the
 same diagnostics as a checks array, with durations in milliseconds and null
 for unavailable timestamps. An empty probe or failed check exits nonzero.
-A working mirror counts as available.
+A working mirror counts as available. Add `--research` to probe aligned WPT
+results, web-features, GitHub commit search and both Bugzilla services. These
+extra checks use public API quotas.
 
 ## Config
 
@@ -212,7 +219,7 @@ A working mirror counts as available.
 | `CR_SEARCH_API_KEY` | built-in key (source.chromium.org; override if it starts returning 401) |
 | `CR_SEARCH_DEBUG` | unset (`1` prints raw source.chromium.org responses to stderr) |
 | `CR_SEARCH_FALLBACK` | `auto` (mirrors after a 401; `always` skips source.chromium.org, `off` never falls back) |
-| `GITHUB_TOKEN` | none (only sent to api.github.com, for `chromium log` on the mirror) |
+| `GITHUB_TOKEN` | none (only sent to api.github.com for Chromium mirror history, also accepts GH_TOKEN) |
 | `SRC_ACCESS_TOKEN` | none (Sourcegraph token for webkit; raises rate limits) |
 
 Run `cross-engine chromium -h` or `cross-engine webkit -h` for the rest.
@@ -236,8 +243,10 @@ Search, find, cat and ls read the working tree, including uncommitted files.
 Repository-relative paths exclude symlinks, VCS metadata and common build outputs.
 Search uses ripgrep when available, with a Python fallback. Local definitions
 are approximate. Local comparison also supports flag, IDL, spec links, brief
-and path-scoped news (requires Git). Remote history, WPT expectations and
-`--ref` are unavailable offline. Local URLs name the engine and relative path.
+and path-scoped news (requires Git). Local `--wpt` reads Gecko metadata or the
+top-level Blink/WebKit expectations and generic baseline. Platform overrides
+require separate inspection. Remote history and `--ref` are unavailable offline.
+Local URLs name the engine and relative path.
 
 ## Performance research
 
@@ -246,7 +255,9 @@ instrumentation, implementation and performance-related commit evidence. Each
 engine shares its limit across categories. JSON rows include `category` and
 `reason`. Use `--local` for working trees, or an engine path to restrict the
 search. Performance test directories are searched even when ordinary compare
-would hide them. The counts describe returned evidence only. Commit subjects
+would hide them. The counts describe returned evidence only.
+JSON also reports the sampled searches, available categories and number of
+commits inspected. Harness code is distinguished by the reason field. Commit subjects
 and source matches cannot establish a measured regression.
 
 ## Opt-in disk cache
@@ -267,7 +278,9 @@ credentials or nonstandard source hosts disables source caching conservatively.
 
 `cross-engine compare --interop css/css-anchor-position -L 5` compares
 [aligned experimental master runs](https://wpt.fyi/) on one WPT revision.
-Supply a directory prefix or test path. Firefox, Chrome and Safari may use
+Supply a root-relative directory prefix or test path. For example, `dom`
+excludes `html/dom`. To reproduce a comparison, append `--run-ids ID ID ID`
+with the three aligned run IDs from an earlier report. Firefox, Chrome and Safari may use
 different operating systems. Blink and Chromium both represent Chrome.
 
 The denominator counts files with observed outcomes across every selected
@@ -282,12 +295,17 @@ versions, platform, revision, dates and links. Use `--wpt` for expectations.
 
 `cross-engine compare --diff ResizeObserver` shows member names from inspected
 interfaces and partial declarations, matching flags and the WPT spec copy
-when found. `not_seen` describes the inspected files only. `unknown` marks
+when found. JSON `spec_sources` lists the reference checkout and files.
+Each side inspects up to 24 distinct remote files and all matching declarations
+in those files. An explicit path scopes IDL lookup. Flag registries and ancestor
+ownership rules remain repository-wide. `not_seen` describes the inspected files only.
+`unknown` marks
 missing or incomplete evidence. Signatures, exposure and actual runtime
 behavior require separate verification.
 
 `cross-engine compare --owners ResizeObserver` selects one likely implementation
-file per engine. Pass an exact repository-relative file path to inspect that
+file per engine. JSON includes its selection method and alternative candidates.
+Pass an exact repository-relative file path to inspect that
 file instead. Reports include Chromium OWNERS, literal Gecko moz.build component
 rules, applicable CODEOWNERS and WebKit contributor metadata where available.
 Lookups are bounded to 12 metadata files. Dynamic rules and complex patterns
@@ -307,7 +325,10 @@ rules are missing.
   references from up to 100 matching GitHub commits, dated by commit. Follow
   the tracker link for direct search. The CLI cannot infer tracker status or
   issue title from a commit. Both modes use public services and require
-  online access. GitHub's unauthenticated commit search quota is shared
+  online access. Roll commits and address-only matches are excluded from
+  these GitHub milestones and linked issues. JSON records whether a subject
+  or body matched and includes an excerpt.
+  GitHub's unauthenticated commit search quota is shared
   across modes, including two searches per engine for timelines.
 
 ## Read-only MCP server
@@ -343,7 +364,16 @@ terms or quoted phrases. The CLI also supports local regular expressions.
 Remote calls send queries to public providers. Doctor, timelines, public
 issues and observed WPT results need remote access. The server limits requests
 to 64 KiB, results to 50 per engine and file reads to one million characters.
+Match excerpts are limited to 600 characters and tool results to 3 MiB.
+Use `mcp --local-only` to disable remote access. Tool calls have a 120-second
+deadline (change with `--timeout SECONDS`) and accept MCP cancellation.
+The server keeps at most two calls running and eight outstanding.
 It writes protocol messages to stdout and diagnostics to stderr.
+
+Search and comparison accept `paths` keyed by engine and `include_vendored`.
+News and bugs accept `since`. Local news requires an engine path. Interop accepts
+`run_ids`. File reads accept inclusive, one-based `start_line` and `end_line`,
+plus `ref` for remote files.
 
 If the client cannot start the server, verify `cross-engine version` in its
 environment or use the absolute executable path. If an engine is unavailable,

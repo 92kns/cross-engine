@@ -25,7 +25,15 @@ from typing import Any, TextIO
 
 import webkit
 from cross_engine_cache import cached_file
-from cross_engine_common import RemoteFileNotFound, positive_limit, record_backend
+from cross_engine_common import (
+    RemoteFileNotFound,
+    github_token,
+    mark_partial,
+    positive_limit,
+    record_backend,
+    record_fallback,
+    take_fallback_notes,
+)
 
 # ---------------------------------------------------------------------------
 # Types
@@ -584,7 +592,6 @@ MIRROR_SEARCH_NOTE = (
     "(regex only: symbol:/usage:/class:/function: are approximated)"
 )
 _down_reason = ""
-_notes = threading.local()
 
 
 def _can_fall_back() -> bool:
@@ -608,14 +615,7 @@ def _note(what: str) -> None:
     record_backend("github-mirror", fallback=True)
     why = "CR_SEARCH_FALLBACK=always" if FALLBACK == "always" else "401"
     msg = f"source.chromium.org: {why}; {what}"
-    notes = _notes.__dict__.setdefault("items", [])
-    if msg not in notes:
-        notes.append(msg)
-
-
-def take_fallback_notes() -> list[str]:
-    """Fallback notes recorded by this thread since the last call."""
-    return _notes.__dict__.pop("items", [])
+    record_fallback(msg)
 
 
 def _with_fallback(grimoire: Callable[[], Any], mirror: Callable[[], Any], what: str):
@@ -705,10 +705,14 @@ def _sg_stream(query: str, display: int, context_lines: int) -> webkit.StreamRes
     res = webkit.stream_search(
         query, display=display, context_lines=context_lines, repo=MIRROR_SG_REPO
     )
-    if not res.matches and any("timed out" in a.lower() for a in res.alerts):
+    if not res.matches and (
+        res.partial or any("timed out" in a.lower() for a in res.alerts)
+    ):
         res = webkit.stream_search(
             query, display=display, context_lines=context_lines, repo=MIRROR_SG_REPO
         )
+    if res.partial:
+        mark_partial("Sourcegraph returned incomplete results")
     return res
 
 
@@ -816,7 +820,7 @@ def mirror_history(path: str, ref: str, limit: int) -> list[dict[str, Any]]:
     """GitHub commits for a path, shaped like Grimoire history entries."""
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "cross-engine"}
     # Optional: a token raises the limit from 60 to 5000 requests an hour.
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    token = github_token()
     if token:
         headers["Authorization"] = f"Bearer {token}"
     first = min(max(limit, 1), 100)
@@ -838,6 +842,7 @@ def mirror_history(path: str, ref: str, limit: int) -> list[dict[str, Any]]:
             break
         except urllib.error.HTTPError as exc:
             if exc.code >= 500 and i < len(sizes) - 1:
+                mark_partial("GitHub history retried with a shorter page")
                 continue
             if exc.code in (403, 429):
                 raise RuntimeError(

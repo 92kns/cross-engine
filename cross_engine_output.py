@@ -49,6 +49,24 @@ def print_flags(results: list[EngineResult], paths: dict[str, str]) -> None:
             sys.stdout.write(f"{name}  {status}  {paint(':' + str(r.line), 'dim')}\n")
 
 
+def _marks(results, spec, name):
+    marks = []
+    if spec:
+        partial = any(
+            r.data.get("reference") and r.data.get("spec_partial") for r in results
+        )
+        marks.append("yes" if name in spec else "?" if partial else "-")
+    for r in results:
+        marks.append(
+            "yes"
+            if name in r.data.get("members", [])
+            else "?"
+            if r.data.get("partial") or not r.rows
+            else "-"
+        )
+    return marks
+
+
 def print_idl(results: list[EngineResult], spec_path: str, spec: list[str]) -> None:
     for res in results:
         head = paint("== " + res.engine, "bold", "cyan")
@@ -56,6 +74,8 @@ def print_idl(results: list[EngineResult], spec_path: str, spec: list[str]) -> N
             sys.stdout.write(f"{head}  {paint('error: ' + res.error, 'red')}\n")
             continue
         sys.stdout.write(f"{head}  {paint(res.summary, 'dim')}\n")
+        for msg in res.notes:
+            print("   note: " + msg)
         for r in res.rows:
             sys.stdout.write(f"{paint(r.location(), 'green')}: {r.text}\n")
     engines = [r for r in results if not r.error]
@@ -69,9 +89,7 @@ def print_idl(results: list[EngineResult], spec_path: str, spec: list[str]) -> N
     sys.stdout.write("\n" + paint("member".ljust(width), "bold"))
     sys.stdout.write("  " + "  ".join(c.ljust(6) for c in cols) + "\n")
     for n in names:
-        marks = (["yes" if n in spec else "-"] if spec else []) + [
-            "yes" if n in r.data.get("members", []) else "-" for r in engines
-        ]
+        marks = _marks(engines, spec, n)
         differs = len(set(marks)) > 1
         cells = "  ".join(
             paint(m.ljust(6), "green" if m == "yes" else "red")
@@ -95,6 +113,8 @@ def print_brief(
             if res.error:
                 out.append(f"- **{label}:** error: {res.error}")
                 continue
+            for msg in res.notes:
+                out.append(f"  - {label} note: {msg}")
             if part == "flags":
                 items = [
                     f"`{r.text}` {r.extra['status']} ([source]({r.url}))"
@@ -121,9 +141,7 @@ def print_brief(
         out += ["## IDL members", "", "| member | " + " | ".join(cols) + " |"]
         out.append("|---" * (len(cols) + 1) + "|")
         for n in names:
-            marks = (["yes" if n in spec else "-"] if spec else []) + [
-                "yes" if n in r.data.get("members", []) else "-" for r in idl_res
-            ]
+            marks = _marks(idl_res, spec, n)
             out.append(f"| `{n}` | " + " | ".join(marks) + " |")
         if spec_path:
             out += ["", f"Spec column from `{spec_path}` (WPT's copy of the spec IDL)."]
@@ -175,7 +193,10 @@ def comparison_json(
     if mode in ("search", "defs"):
         out["query"].update(mode=q.mode, case=q.case)
         out["start"] = {res.engine: res.start for res in results if res.start}
-    if mode in ("interop", "owners", "bugs", "timeline"):
+    partial = [r.engine for r in results if r.data.get("partial")]
+    if partial:
+        out["partial"] = partial
+    if mode in ("interop", "owners", "bugs", "timeline", "perf", "news"):
         out[mode] = {res.engine: res.data for res in results if res.data}
     if mode == "spec":
         out["query"]["regex"] = q.text
@@ -239,10 +260,18 @@ class Report:
     def as_dict(self) -> dict:
         req = self.request
         if self.parts is not None:
-            return brief_json(req.raw, self.parts, self.spec_path, self.spec)
-        payload = comparison_json(
-            req.mode, req.raw, req.query, self.results, self.spec_path, self.spec
-        )
+            payload = brief_json(req.raw, self.parts, self.spec_path, self.spec)
+        else:
+            payload = comparison_json(
+                req.mode, req.raw, req.query, self.results, self.spec_path, self.spec
+            )
+        for result in self.results:
+            if result.data.get("reference"):
+                payload["spec_sources"] = dict(
+                    engine=result.engine,
+                    paths=result.data["spec_paths"],
+                    partial=result.data["spec_partial"],
+                )
         if req.mode == "diff":
             payload["diff"] = cross_engine_diff.matrix(
                 self.results, self.spec_path, self.spec
@@ -255,6 +284,9 @@ class Report:
 def display_report(report: Report, paths: dict[str, str]) -> None:
     mode = report.request.mode
     results, spec_path, spec = report.results, report.spec_path, report.spec
+    for r in results:
+        if r.data.get("reference"):
+            spec_path = ", ".join(r.data["spec_paths"])
     if report.parts is not None:
         print_brief(report.request.raw, report.parts, spec_path, spec)
         return

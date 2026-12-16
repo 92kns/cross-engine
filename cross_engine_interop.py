@@ -81,8 +81,6 @@ def _outcome(item: dict | None) -> tuple[str, int | None, int | None]:
 def _matches(test: str, path: str) -> bool:
     # GET search is a substring search. Enforce directory boundaries locally.
     name = test.lstrip("/")
-    if "/" not in path and "/" in name:
-        return path in name.split("/") or name.split("?")[0].endswith("/" + path)
     return name == path or name.startswith((path + "/", path + "?"))
 
 
@@ -216,14 +214,27 @@ def _compare(engines, path, limit, selected, search):
 
 
 def interop(
-    engines: list[str], raw: str, limit: int, cache: Cache
+    engines: list[str],
+    raw: str,
+    limit: int,
+    cache: Cache,
+    run_ids: tuple[int, ...] = (),
 ) -> list[EngineResult]:
     """Resolve and query one aligned trio, even for a subset of engines."""
     try:
         path = raw.strip().strip("/")
         if not path or ".." in path.split("/"):
             raise ValueError("expected a WPT test path or directory prefix")
-        key = ["wpt.fyi", RUNS, path, "legacy_status-v1"]
+        runs_url = RUNS
+        if run_ids:
+            if (
+                len(run_ids) != 3
+                or len(set(run_ids)) != 3
+                or not all(type(i) is int and i > 0 for i in run_ids)
+            ):
+                raise ValueError("expected three distinct positive run IDs")
+            runs_url = SITE + "/api/runs?" + urlencode({"run_id": run_ids}, doseq=True)
+        key = ["wpt.fyi", runs_url, path, "legacy_status-v2"]
         hit = cache.get(key)
         if hit:
             payload, age = hit
@@ -233,14 +244,16 @@ def interop(
             for result in results:
                 result.notes.append(f"wpt.fyi cache hit, {age:.0f}s old")
             return results
-        runs = _fetch(RUNS)
+        runs = _fetch(runs_url)
         selected = _select(runs)
+        if run_ids and set(run_ids) != {r["id"] for r in runs}:
+            raise ValueError("provider returned different run IDs")
         ids = ",".join(str(run["id"]) for run in runs)
         search = _fetch(f"{SITE}/api/search?run_ids={ids}&q={quote(path, safe='')}")
         results, cacheable = _compare(engines, path, limit, selected, search)
         if cacheable:
             cache.put(key, {"runs": runs, "search": search}, DATA_TTL)
         return results
-    except (*BACKEND_ERRORS, KeyError, TypeError, AttributeError) as exc:
+    except BACKEND_ERRORS as exc:
         message = str(exc) or type(exc).__name__
         return [EngineResult(engine, error=f"wpt.fyi: {message}") for engine in engines]
