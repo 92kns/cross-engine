@@ -172,7 +172,7 @@ def comparison_json(
     if mode in ("search", "defs"):
         out["query"].update(mode=q.mode, case=q.case)
         out["start"] = {res.engine: res.start for res in results if res.start}
-    if mode == "interop":
+    if mode in ("interop", "owners"):
         out[mode] = {res.engine: res.data for res in results if res.data}
     if mode == "spec":
         out["query"]["regex"] = q.text

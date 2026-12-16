@@ -37,6 +37,7 @@ if sys.version_info < (3, 13):  # noqa: UP036 (friendly error on old Pythons)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chromium
+import cross_engine_diff
 import webkit
 from cross_engine_cache import (
     DATA_TTL,
@@ -74,6 +75,7 @@ from cross_engine_output import (
     print_idl,
     write_json,
 )
+from cross_engine_owners import owners
 from cross_engine_perf import perf
 
 VERSION = "cross-engine/0.2"
@@ -863,7 +865,11 @@ IDL_DEF = r"^\s*(\S*\]\s*)?(partial\s+)?(callback\s+)?interface\s+(mixin\s+)?{na
 
 def _is_spec_copy(path: str) -> bool:
     # Each engine vendors WPT's interfaces/*.idl, which is the spec's own IDL.
-    return "/interfaces/" in path and ("wpt" in path or "web-platform-tests" in path)
+    return "/interfaces/" in path and (
+        "wpt" in path
+        or "web-platform-tests" in path
+        or path.startswith("testing/web-platform/tests/")
+    )
 
 
 def idl_members(block: str) -> list[str]:
@@ -913,7 +919,7 @@ def idl_block(lines: list[str], start: int) -> str:
     out = []
     for line in lines[start - 1 : start + 400]:
         out.append(line)
-        if re.match(r"\s*};", line):
+        if re.search(r"}\s*;", line):
             break
     return "\n".join(out)
 
@@ -930,6 +936,8 @@ def idl_engine(engine: str, name: str, backend: Backend | None = None) -> Engine
         tree = GECKO_TREE if engine == "gecko" else WEBKIT_TREE
         ext = ".webidl" if engine == "gecko" else ".idl"
         data = searchfox_search(regex, tree=tree, regexp=True, case=True, path=ext)
+        if data.get("*timedout*"):
+            res.data["partial"] = True
         hits = [
             (r.path, r.line) for r in searchfox_rows(data, engine=engine, tree=tree)
         ]
@@ -943,7 +951,9 @@ def idl_engine(engine: str, name: str, backend: Backend | None = None) -> Engine
                 for sn in f.snippets:
                     hits += [(f.path, ln.line_number) for ln in sn.lines if ln.ranges]
     members: list[str] = []
-    for path, line in hits:
+    if len(hits) >= 30:
+        res.data["partial"] = True
+    for path, line in dict.fromkeys(hits):
         spec = _is_spec_copy(path)
         if spec:
             if isinstance(backend, LocalBackend):
@@ -956,7 +966,12 @@ def idl_engine(engine: str, name: str, backend: Backend | None = None) -> Engine
             continue
         if is_vendored(path):
             continue
+        if len(res.rows) >= 4:
+            res.data["partial"] = True
+            continue
         block = idl_block(backend.read(path), line)
+        if not re.search(r"}\s*;", block):
+            res.data["partial"] = True
         found = idl_members(block)
         members += [m for m in found if m not in members]
         url = (
@@ -979,8 +994,10 @@ def idl_engine(engine: str, name: str, backend: Backend | None = None) -> Engine
                 extra={"members": found},
             )
         )
-        if len(res.rows) >= 4:
-            break
+    if res.rows and all("partial interface" in r.text for r in res.rows):
+        res.data["partial"] = True
+    if res.data.get("partial"):
+        res.notes.append("Partial IDL coverage")
     res.data["members"] = members
     res.summary = (
         f"{len(members)} members in {len(res.rows)} file(s)"
@@ -1267,6 +1284,8 @@ def parse_engines(spec: str) -> list[str]:
 
 
 MODES = (
+    "owners",
+    "diff",
     "interop",
     "perf",
     "defs",
@@ -1378,6 +1397,12 @@ def _execute(backend: Backend, request: Request) -> EngineResult:
     e = backend.engine
     if mode in ("search", "defs", "spec"):
         return backend.search(request.query, limit, mode == "defs", request.show_all)
+    if mode == "owners":
+        return run_engine(partial(owners, backend, raw, limit), e, limit, True)
+    if mode == "diff":
+        idl = run_engine(partial(idl_engine, e, raw, backend), e, 4, True)
+        flags = run_engine(partial(_flag_rows, e, raw, limit, backend), e, limit, True)
+        return cross_engine_diff.combine(idl, flags, limit)
     if mode == "perf":
         return perf(backend, raw, limit, commit_search)
     if mode == "find":
@@ -1445,8 +1470,10 @@ def cmd_compare(argv: list[str]) -> int:
                 raise ValueError("--defs takes a single symbol name")
         elif mode == "spec":
             q = Query(spec_regex(raw), "regex")
-        elif mode == "idl" and not re.fullmatch(r"\w+", raw):
-            raise ValueError("--idl takes an interface name, e.g. ResizeObserverEntry")
+        elif mode in ("idl", "diff") and not re.fullmatch(r"\w+", raw):
+            raise ValueError(
+                f"--{mode} takes an interface name, e.g. ResizeObserverEntry"
+            )
         else:
             q = Query(raw, mode)
         since = parse_since(opts.since)
@@ -1506,9 +1533,21 @@ def cmd_compare(argv: list[str]) -> int:
                 "use --engines gecko,chromium,webkit for build or infra code"
             )
 
-    spec_path, spec = spec_members(results) if mode == "idl" else ("", [])
+    spec_path, spec = spec_members(results) if mode in ("idl", "diff") else ("", [])
     if opts.json:
-        write_json(comparison_json(mode, raw, q, results, spec_path, spec))
+        payload = comparison_json(mode, raw, q, results, spec_path, spec)
+        if mode == "diff":
+            payload["diff"] = cross_engine_diff.matrix(results, spec_path, spec)
+            if spec_path:
+                payload["spec_idl"] = spec_path
+        write_json(payload)
+    elif mode == "diff":
+        print_compare(results, {})
+        cross_engine_diff.print_matrix(
+            cross_engine_diff.matrix(results, spec_path, spec)
+        )
+        if spec_path:
+            print(f"Spec IDL: {spec_path}")
     elif mode == "flag":
         print_flags(results, FLAG_FILES)
     elif mode == "idl":
@@ -1705,6 +1744,8 @@ Modes:
   --find <name>            File and directory names. A good first step for
                            "how does X work" questions.
   --defs <symbol>          Definitions of a symbol only
+  --diff <Interface>       Compare IDL evidence and feature flag settings
+  --owners <name|path>     Find review rules, components and contributors
   --perf <feature>         Benchmarks, instrumentation, source and commit evidence
   --flag <feature>         Feature-flag status: on, experimental, or no flag?
                            Matches flag names containing the term, ignoring

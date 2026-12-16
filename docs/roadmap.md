@@ -57,7 +57,7 @@ Do not push or publish.
   skipped, missing, timeout, crash and error outcomes. Highlight disagreements
   with shared-coverage denominators. Separate empty, unknown and zero passes.
   Keep --wpt for repository expectations.
-- [ ] **6. Differences and ownership (Medium).** compare --diff reuses IDL
+- [x] **6. Differences and ownership (Medium).** compare --diff reuses IDL
   (including partial interfaces), flags and specification references. Show
   common members, differences and unknowns, distinguishing incomplete evidence.
   compare --owners resolves implementation paths, applicable Chromium OWNERS,
@@ -103,3 +103,4 @@ M2 checked local Firefox IntersectionObserver and isolated checkout tests. Next 
 M3 passed ranking fixtures and live IntersectionObserver searches across all three engines. Next is caching.
 M4 verified cache expiry, concurrent access, offline hits, bypass, exclusion and eviction. Next is WPT interoperability.
 M5 verified 566 live CSS anchor test files with 565 shared in the sampled run. Next are differences and ownership.
+M6 verified local Firefox ResizeObserver declaration, flag, component and history evidence plus ownership rule fixtures. Next are timelines and bugs.

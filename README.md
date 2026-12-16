@@ -269,3 +269,19 @@ subtests are outside that denominator. Disagreements compare file outcomes and
 aggregate counts, which cannot identify individual failing assertions. The
 limit affects displayed rows only. JSON includes per-engine `interop` totals,
 versions, platform, revision, dates and links. Use `--wpt` for expectations.
+
+## IDL differences and ownership
+
+`cross-engine compare --diff ResizeObserver` shows member names from inspected
+interfaces and partial declarations, matching flags and the WPT spec copy
+when found. `not_seen` describes the inspected files only. `unknown` marks
+missing or incomplete evidence. Signatures, exposure and actual runtime
+behavior require separate verification.
+
+`cross-engine compare --owners ResizeObserver` selects one likely implementation
+file per engine. Pass an exact repository-relative file path to inspect that
+file instead. Reports include Chromium OWNERS, literal Gecko moz.build component
+rules, applicable CODEOWNERS and WebKit contributor metadata where available.
+Lookups are bounded to 12 metadata files. Dynamic rules and complex patterns
+may be missed. Recent contributors are listed separately when formal reviewer
+rules are missing.

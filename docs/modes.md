@@ -71,3 +71,8 @@ references and interleaves categories. Local or path-scoped history checks
 --interop requests one set of aligned experimental master runs and maps search
 columns by run ID, independent of engine and API order. Compute coverage before
 trimming rows. Never convert empty coverage into a pass percentage.
+
+--diff combines two independently guarded searches for members and flags.
+Absence in a truncated or missing interface stays unknown. --owners resolves
+one target per engine and statically reads rules up its ancestor chain.
+Never execute checkout build scripts to derive ownership.

@@ -159,7 +159,13 @@ class LocalBackend:
             and (entry.is_file() or entry.is_dir())
         )
 
-    def files(self, literal: str = "", case: bool = False, regex: bool = False):
+    def files(
+        self,
+        literal: str = "",
+        case: bool = False,
+        regex: bool = False,
+        suffix: str = "",
+    ):
         base = self.resolve(self.path)
         if not base.is_dir():
             raise ValueError(f"no local directory: {self.path}")
@@ -176,6 +182,8 @@ class LocalBackend:
                 "--max-filesize",
                 str(webkit.MAX_FILE_BYTES),
             ]
+            if suffix:
+                args.extend(["-g", "*" + suffix])
             for name in (*SKIP, "obj-*", ".env*"):
                 args.extend(["-g", f"!{name}"])
             if literal:
@@ -205,6 +213,8 @@ class LocalBackend:
                 d for d in dirs if not excluded(d) and not (parent / d).is_symlink()
             )
             for name in sorted(files):
+                if not name.endswith(suffix):
+                    continue
                 f = parent / name
                 if not excluded(name) and not f.is_symlink() and f.is_file():
                     yield f.relative_to(self.base).as_posix()
@@ -236,7 +246,10 @@ class LocalBackend:
             re.fullmatch(r"[a-zA-Z0-9]+(?:\[-_\]\?[a-zA-Z0-9]+)*", q.text)
         )
         for path in self.files(
-            q.text if q.mode != "regex" or portable else "", q.case or defs, portable
+            q.text if q.mode != "regex" or portable else "",
+            q.case or defs,
+            portable,
+            suffix,
         ):
             if not path.endswith(suffix) or (not show_all and is_vendored(path)):
                 continue
