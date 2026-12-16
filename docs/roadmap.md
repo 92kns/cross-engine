@@ -23,7 +23,7 @@ Do not push or publish.
   JSON Schema for comparison output including brief. Add doctor --json and
   --verbose for availability, timing, fallback, errors and index freshness
   where known. Keep non-blocking Grimoire CI.
-- [ ] **2. Local checkouts (Medium).** Support single-engine search, find, cat,
+- [x] **2. Local checkouts (Medium).** Support single-engine search, find, cat,
   ls and applicable comparisons. Configure CROSS_ENGINE_{GECKO,CHROMIUM,WEBKIT}_ROOT
   with per-invocation engine root overrides for worktrees. Blink shares
   Chromium's checkout and scope. --local guarantees offline operation and
@@ -99,3 +99,4 @@ applicable.
 ## Current state
 
 M1 passed 36 offline tests, wheel smoke test and nine live probes (Blink via mirror). Next is local checkout support.
+M2 checked local Firefox IntersectionObserver and isolated checkout tests. Next is performance research.

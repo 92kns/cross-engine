@@ -57,3 +57,8 @@ still applies to chromium/src. Use query-level filters in compare workers.
 The renderers emit [v1 comparison JSON](compare.schema.json), including a
 distinct brief shape. Doctor records routing and index metadata in a per-probe
 context, without making extra network requests.
+
+LocalBackend resolves paths under a configured root. The local branch of
+execute_mode must never call a remote client, including nested brief or spec
+lookups. Only unconfigured engines can opt into remote dispatch with
+--local --allow-remote. Local IDL stores parsed spec members directly.

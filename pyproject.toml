@@ -16,7 +16,7 @@ dependencies = []
 cross-engine = "cross_engine:run"
 
 [tool.setuptools]
-py-modules = ["cross_engine", "cross_engine_common", "cross_engine_core", "cross_engine_output", "cross_engine_doctor", "chromium", "webkit"]
+py-modules = ["cross_engine", "cross_engine_common", "cross_engine_core", "cross_engine_local", "cross_engine_output", "cross_engine_doctor", "chromium", "webkit"]
 
 [tool.ruff]
 target-version = "py313"

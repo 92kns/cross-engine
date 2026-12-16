@@ -208,3 +208,25 @@ Run `cross-engine chromium -h` or `cross-engine webkit -h` for the rest.
 ## License
 
 MIT. `chromium.py` is based on [jclay/chromium-search](https://github.com/jclay/chromium-search) (MIT, Joel Clay). See LICENSE.
+
+## Local checkouts
+
+Set `CROSS_ENGINE_GECKO_ROOT`, `CROSS_ENGINE_CHROMIUM_ROOT` (also used for
+Blink) or `CROSS_ENGINE_WEBKIT_ROOT`. Paths point to source roots. Override
+with `--gecko-root`, `--blink-root`, `--chromium-root`, `--webkit-root` or
+`--root` for single-engine commands.
+
+```sh
+cross-engine compare --local --engines gecko --gecko-root ~/firefox IntersectionObserver
+cross-engine compare --local --allow-remote --find WebGPU
+cross-engine gecko --local cat dom/webidl/ResizeObserver.webidl
+```
+
+`--local` is offline. Only `--allow-remote` in compare sends the query to
+engines without a configured root. Invalid configured roots remain errors.
+Search, find, cat and ls read the working tree, including uncommitted files.
+Repository-relative paths exclude symlinks, VCS metadata and common build outputs.
+Search uses ripgrep when available, with a Python fallback. Local definitions
+are approximate. Local comparison also supports flag, IDL, spec links, brief
+and path-scoped news (requires Git). Remote history, WPT expectations and
+`--ref` are unavailable offline. Local URLs name the engine and relative path.

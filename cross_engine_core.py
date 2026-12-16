@@ -144,3 +144,16 @@ def run_engine(
     res.start = res.start[:3]
     res.rows = res.rows[:limit]
     return res
+
+
+# Vendored code and benchmark copies that drown out engine code in compare.
+VENDORED_PATH = re.compile(
+    r"(^|/)third_party/(?!blink/)"
+    r"|^(Source/ThirdParty|PerformanceTests|Websites)/"
+    r"|^__GENERATED__/"
+    r"|^\."  # tooling and agent docs: .agents/, .github/, ...
+)
+
+
+def is_vendored(path: str) -> bool:
+    return bool(VENDORED_PATH.search(path))

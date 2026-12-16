@@ -47,9 +47,11 @@ from cross_engine_core import (
     Request,
     Row,
     compare,
+    is_vendored,
     run_engine,
 )
 from cross_engine_doctor import cmd_doctor
+from cross_engine_local import LocalBackend, add_roots, root_for, single_local
 from cross_engine_output import (
     brief_json,
     comparison_json,
@@ -86,25 +88,7 @@ SEARCHFOX_CLI_CMDS = (
 GROUP_ORDER = ("normal", "test", "third_party", "generated")
 # searchfox puts these result groups aside; compare hides them by default.
 VENDORED_GROUPS = ("third_party", "generated")
-# Vendored code and benchmark copies that drown out engine code in compare.
-VENDORED_PATH = re.compile(
-    r"(^|/)third_party/(?!blink/)"
-    r"|^(Source/ThirdParty|PerformanceTests|Websites)/"
-    r"|^__GENERATED__/"
-    r"|^\."  # tooling and agent docs: .agents/, .github/, ...
-)
 
-
-# ---------------------------------------------------------------------------
-# Path filters
-# ---------------------------------------------------------------------------
-
-
-def is_vendored(path: str) -> bool:
-    return bool(VENDORED_PATH.search(path))
-
-
-# ---------------------------------------------------------------------------
 # Query model shared by compare
 # ---------------------------------------------------------------------------
 
@@ -635,24 +619,20 @@ def flag_engine(engine: str, term: str, limit: int) -> EngineResult:
     return run_engine(partial(_flag_rows, engine, term, limit), engine, limit, True)
 
 
-def _flag_rows(engine: str, term: str, limit: int) -> EngineResult:
+def _flag_rows(
+    engine: str, term: str, limit: int, backend: Backend | None = None
+) -> EngineResult:
     path = FLAG_FILES[engine]
     norm = _norm(term)
     if not norm:
         return EngineResult(engine, error="empty flag name")
-    if engine == "gecko":
-        lines = gecko_cat(path, None)
-        entries = gecko_flags(lines, norm)
-    elif engine == "webkit":
-        lines = webkit.fetch_file_contents(path)
-        entries = webkit_flags(lines, norm)
-    else:
-        try:
-            lines = chromium.fetch_file_contents(path)
-        except chromium.GrimoireAuthError:
-            # source.chromium.org sometimes answers 401 for a moment.
-            lines = chromium.fetch_file_contents(path)
-        entries = blink_flags(lines, norm)
+    backend = backend or RemoteBackend(engine)
+    try:
+        lines = backend.read(path)
+    except chromium.GrimoireAuthError:
+        lines = backend.read(path)
+    parse = {"gecko": gecko_flags, "webkit": webkit_flags}.get(engine, blink_flags)
+    entries = parse(lines, norm)
     res = EngineResult(engine)
 
     def is_switch(e: dict) -> bool:
@@ -926,10 +906,15 @@ def idl_block(lines: list[str], start: int) -> str:
     return "\n".join(out)
 
 
-def idl_engine(engine: str, name: str) -> EngineResult:
+def idl_engine(engine: str, name: str, backend: Backend | None = None) -> EngineResult:
     res = EngineResult(engine)
     regex = IDL_DEF.format(name=name)
-    if engine in ("gecko", "webkit"):
+    backend = backend or RemoteBackend(engine)
+    if isinstance(backend, LocalBackend):
+        ext = ".webidl" if engine == "gecko" else ".idl"
+        matches = backend.matches(Query(regex, "regex", True), 30, suffix=ext)
+        hits = [(r.path, r.line) for r in matches.rows]
+    elif engine in ("gecko", "webkit"):
         tree = GECKO_TREE if engine == "gecko" else WEBKIT_TREE
         ext = ".webidl" if engine == "gecko" else ".idl"
         data = searchfox_search(regex, tree=tree, regexp=True, case=True, path=ext)
@@ -949,11 +934,17 @@ def idl_engine(engine: str, name: str) -> EngineResult:
     for path, line in hits:
         spec = _is_spec_copy(path)
         if spec:
-            res.data.setdefault("spec", (path, line))
+            if isinstance(backend, LocalBackend):
+                res.data["local_spec"] = (
+                    path,
+                    idl_members(idl_block(backend.read(path), line)),
+                )
+            else:
+                res.data.setdefault("spec", (path, line))
             continue
         if is_vendored(path):
             continue
-        block = idl_block(_fetch_lines(engine, path), line)
+        block = idl_block(backend.read(path), line)
         found = idl_members(block)
         members += [m for m in found if m not in members]
         url = (
@@ -989,6 +980,8 @@ def idl_engine(engine: str, name: str) -> EngineResult:
 
 def spec_members(results: list[EngineResult]) -> tuple[str, list[str]]:
     for res in results:
+        if "local_spec" in res.data:
+            return res.data["local_spec"]
         if "spec" in res.data:
             path, line = res.data["spec"]
             try:
@@ -1221,26 +1214,25 @@ def wpt_engine(engine: str, raw: str, limit: int) -> EngineResult:
 # ---------------------------------------------------------------------------
 
 
-def brief(term: str, engines: list[str], limit: int) -> dict[str, dict]:
-    want_idl = bool(re.fullmatch(r"[A-Z]\w+", term))
-    q = Query(term, "term")
-    jobs = {}
-    with ThreadPoolExecutor(max_workers=len(engines) * 4) as pool:
-        for e in engines:
-            jobs[(e, "flags")] = pool.submit(flag_engine, e, term, limit)
-            jobs[(e, "files")] = pool.submit(
-                find_engine, e, term, DEFAULT_PATHS.get(e, ""), limit, False
-            )
-            jobs[(e, "definitions")] = pool.submit(
-                search_engine, e, q, DEFAULT_PATHS.get(e, ""), limit, True, False
-            )
-            if want_idl:
-                jobs[(e, "idl")] = pool.submit(
-                    run_engine, partial(idl_engine, e, term), e, limit, True
+def brief(term: str, backends: list[Backend], limit: int) -> dict[str, dict]:
+    sections = {"flags": "flag", "files": "find", "definitions": "defs"}
+    if re.fullmatch(r"[A-Z]\w+", term):
+        sections["idl"] = "idl"
+    with ThreadPoolExecutor(max_workers=len(backends) * len(sections)) as pool:
+        jobs = {
+            b.engine: {
+                part: pool.submit(
+                    execute_mode,
+                    b,
+                    Request(mode, term, Query(term, "term"), limit, False),
                 )
+                for part, mode in sections.items()
+            }
+            for b in backends
+        }
         return {
-            e: {part: jobs[(e, part)].result() for (en, part) in jobs if en == e}
-            for e in engines
+            e: {part: future.result() for part, future in parts.items()}
+            for e, parts in jobs.items()
         }
 
 
@@ -1283,7 +1275,11 @@ class RemoteBackend:
             return gecko_cat(path, ref)
         if self.engine == "webkit":
             return webkit.fetch_file_contents(path, ref)
-        return chromium.fetch_file_contents(path, ref or "refs/heads/main")
+        return (
+            chromium.fetch_file_contents(path, ref)
+            if ref
+            else chromium.fetch_file_contents(path)
+        )
 
     def list_dir(self, path: str, ref: str | None = None) -> list[tuple[str, str]]:
         if self.engine == "gecko":
@@ -1300,6 +1296,16 @@ class RemoteBackend:
 
 
 def execute_mode(backend: Backend, request: Request) -> EngineResult:
+    try:
+        if isinstance(backend, LocalBackend):
+            backend.resolve(backend.path)
+            return backend.annotate(_execute(backend, request))
+        return _execute(backend, request)
+    except BACKEND_ERRORS as exc:
+        return EngineResult(backend.engine, error=str(exc) or type(exc).__name__)
+
+
+def _execute(backend: Backend, request: Request) -> EngineResult:
     mode, raw, limit = request.mode, request.raw, request.limit
     e = backend.engine
     if mode in ("search", "defs", "spec"):
@@ -1307,7 +1313,11 @@ def execute_mode(backend: Backend, request: Request) -> EngineResult:
     if mode == "find":
         return backend.find(raw, limit, request.show_all)
     if mode == "flag":
-        return flag_engine(e, raw, limit)
+        return run_engine(partial(_flag_rows, e, raw, limit, backend), e, limit, True)
+    if isinstance(backend, LocalBackend) and mode in ("news", "history", "wpt"):
+        if mode == "news" and backend.user_path:
+            return news_engine(backend, raw, request.since, limit)
+        raise ValueError(f"local --{mode} unavailable (use --news with an engine path)")
     if mode == "news":
         return run_engine(
             partial(news_engine, backend, raw, request.since, limit), e, limit, True
@@ -1315,7 +1325,7 @@ def execute_mode(backend: Backend, request: Request) -> EngineResult:
     if mode == "history":
         return run_engine(partial(history_engine, e, raw), e, limit, True)
     if mode == "idl":
-        return run_engine(partial(idl_engine, e, raw), e, limit, True)
+        return run_engine(partial(idl_engine, e, raw, backend), e, limit, True)
     if mode == "wpt":
         return run_engine(partial(wpt_engine, e, raw, limit), e, limit, True)
     raise ValueError(f"Unsupported mode: {mode}")
@@ -1324,6 +1334,8 @@ def execute_mode(backend: Backend, request: Request) -> EngineResult:
 def cmd_compare(argv: list[str]) -> int:
     p = argparse.ArgumentParser(prog="cross-engine compare", add_help=False)
     p.add_argument("query", nargs="*")
+    add_roots(p)
+    p.add_argument("--allow-remote", action="store_true")
     p.add_argument("--engines", default=",".join(ENGINES))
     p.add_argument("-L", "--limit", type=positive_limit, default=10)
     p.add_argument("--json", action="store_true")
@@ -1373,19 +1385,33 @@ def cmd_compare(argv: list[str]) -> int:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
 
+    if not opts.local and (
+        opts.allow_remote
+        or any(getattr(opts, f"{e}_root") for e in (*ENGINES, "chromium"))
+    ):
+        p.error("root overrides and --allow-remote require --local")
+    backends: list[Backend] = []
+    for e in engines:
+        root = root_for(opts, e)
+        if opts.local and (root or not opts.allow_remote):
+            backends.append(LocalBackend(e, root, paths[e], user_paths[e]))
+        else:
+            backends.append(RemoteBackend(e, paths[e], user_paths[e]))
+
     if mode == "brief":
-        parts = brief(raw, engines, min(limit, 5))
+        parts = brief(raw, backends, min(limit, 5))
         spec_path, spec = spec_members([p["idl"] for p in parts.values() if "idl" in p])
         if opts.json:
             write_json(brief_json(raw, parts, spec_path, spec))
         else:
             print_brief(raw, parts, spec_path, spec)
-        return 0
+        return (
+            0
+            if any(not r.error for parts_e in parts.values() for r in parts_e.values())
+            else 1
+        )
 
     request = Request(mode, raw, q, limit, show_all, since)
-    backends: list[Backend] = [
-        RemoteBackend(e, paths[e], user_paths[e]) for e in engines
-    ]
     results = compare(backends, request, execute_mode)
 
     for res in results:
@@ -1612,6 +1638,9 @@ Modes:
   --brief <feature>        One Markdown page: flags, files, definitions and IDL
 
 Flags:
+  --local                  Offline working trees from CROSS_ENGINE_<ENGINE>_ROOT
+  --<engine>-root <dir>    Override a local root (--root for a single engine)
+  --allow-remote           With --local, query unconfigured engines online
   --engines <list>         Comma list (default: gecko,blink,webkit; also chromium).
                            blink only covers third_party/blink. For build, infra
                            or docs topics, use gecko,chromium,webkit.
@@ -1674,6 +1703,12 @@ def main(argv: list[str]) -> int:
             [RemoteBackend(e, DEFAULT_PATHS.get(e, "")) for e in ENGINES],
             find_searchfox_cli(),
         )
+    if cmd in (*ENGINES, "chromium") and "--local" in rest:
+        try:
+            return single_local(cmd, rest)
+        except BACKEND_ERRORS as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
     if cmd == "gecko":
         return cmd_gecko(rest)
     if cmd == "webkit":
