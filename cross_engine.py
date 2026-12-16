@@ -24,10 +24,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date, timedelta
 from functools import partial
-from http.client import HTTPException
 from pathlib import Path
 
 if sys.version_info < (3, 13):  # noqa: UP036 (friendly error on old Pythons)
@@ -40,8 +39,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import chromium
 import webkit
 from cross_engine_common import RemoteFileNotFound, positive_limit
+from cross_engine_core import (
+    BACKEND_ERRORS,
+    Backend,
+    EngineResult,
+    Query,
+    Request,
+    Row,
+    compare,
+    run_engine,
+)
+from cross_engine_doctor import cmd_doctor
+from cross_engine_output import (
+    brief_json,
+    comparison_json,
+    note,
+    paint,
+    print_brief,
+    print_compare,
+    print_flags,
+    print_idl,
+    write_json,
+)
 
-BACKEND_ERRORS = (RuntimeError, ValueError, OSError, HTTPException)
 VERSION = "cross-engine/0.2"
 SEARCHFOX = os.environ.get("CROSS_ENGINE_SEARCHFOX", "https://searchfox.org")
 GECKO_TREE = os.environ.get("CROSS_ENGINE_GECKO_TREE", "firefox-main")
@@ -66,10 +86,6 @@ SEARCHFOX_CLI_CMDS = (
 GROUP_ORDER = ("normal", "test", "third_party", "generated")
 # searchfox puts these result groups aside; compare hides them by default.
 VENDORED_GROUPS = ("third_party", "generated")
-DOC_BUILD = re.compile(
-    r"\.(md|rst)$|(^|/)docs?/|(^|/)(BUILD\.gn|moz\.build|CMakeLists\.txt)$"
-    r"|\.(gni|configure|xcconfig|cmake|mozbuild)$"
-)
 # Vendored code and benchmark copies that drown out engine code in compare.
 VENDORED_PATH = re.compile(
     r"(^|/)third_party/(?!blink/)"
@@ -80,68 +96,8 @@ VENDORED_PATH = re.compile(
 
 
 # ---------------------------------------------------------------------------
-# Output helpers
+# Path filters
 # ---------------------------------------------------------------------------
-
-_color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
-_CODES = {"bold": "1", "dim": "2", "red": "31", "green": "32", "cyan": "36"}
-
-
-def paint(text: str, *names: str) -> str:
-    if not _color or not names:
-        return text
-    codes = ";".join(_CODES[n] for n in names)
-    return f"\033[{codes}m{text}\033[0m"
-
-
-def note(msg: str) -> None:
-    sys.stderr.write(f"note: {msg}\n")
-
-
-def write_json(data: object) -> None:
-    sys.stdout.write(json.dumps(data, indent=2) + "\n")
-
-
-@dataclass
-class Row:
-    engine: str
-    path: str
-    line: int  # 0 for file-name matches
-    text: str
-    url: str
-    source: str
-    kind: str | None = None
-    vendored: bool = False
-    extra: dict | None = None  # mode-specific fields, e.g. a flag's status
-
-    def as_dict(self) -> dict:
-        d = {
-            "engine": self.engine,
-            "path": self.path,
-            "line": self.line,
-            "text": self.text,
-            "url": self.url,
-            "source": self.source,
-        }
-        if self.kind:
-            d["kind"] = self.kind
-        if self.extra:
-            d.update(self.extra)
-        return d
-
-    def location(self) -> str:
-        return f"{self.path}:{self.line}" if self.line else self.path
-
-
-@dataclass
-class EngineResult:
-    engine: str
-    rows: list[Row] = field(default_factory=list)
-    error: str | None = None
-    notes: list[str] = field(default_factory=list)
-    summary: str = ""  # one-line verdict, e.g. for --wpt
-    start: list[str] = field(default_factory=list)  # docs/build hits (search)
-    data: dict = field(default_factory=dict)  # mode-specific, e.g. IDL members
 
 
 def is_vendored(path: str) -> bool:
@@ -151,13 +107,6 @@ def is_vendored(path: str) -> bool:
 # ---------------------------------------------------------------------------
 # Query model shared by compare
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class Query:
-    text: str
-    mode: str  # "term", "phrase" or "regex"
-    case: bool = False
 
 
 _CASE = re.compile(r"(^|\s)case:yes(?=\s|$)")
@@ -377,8 +326,7 @@ def find_searchfox_cli() -> str | None:
 
 
 def _scope(path: str) -> str:
-    # A file: filter, not chromium.set_scope(), since compare runs engines in
-    # parallel threads and set_scope changes module globals.
+    # Keep each comparison scope in its query, including in worker threads.
     return f"file:^{re.escape(path.strip('/'))}/ " if path.strip("/") else ""
 
 
@@ -482,44 +430,6 @@ def webkit_rows(q: Query, path: str, fetch: int, defs: bool) -> EngineResult:
                 vendored=is_vendored(f.path),
             )
         )
-    return res
-
-
-def run_engine(job, engine: str, limit: int, show_all: bool) -> EngineResult:
-    """Run one engine's job, turn failures into an error, and trim the rows."""
-    chromium.take_fallback_notes()  # drop leftovers from this pool thread
-    try:
-        res = job()
-    except TimeoutError:
-        return EngineResult(engine, error="timed out")
-    except BACKEND_ERRORS as exc:
-        return EngineResult(engine, error=str(exc))
-    fallback = chromium.take_fallback_notes()
-    if fallback:
-        res.notes += fallback
-        for r in res.rows:
-            if r.source == "grimoire":
-                r.source = "github-mirror"
-    if not show_all:
-        kept = [r for r in res.rows if not r.vendored]
-        hidden = len(res.rows) - len(kept)
-        res.rows = kept
-        if hidden:
-            res.notes.append(
-                f"hid {hidden} third-party, vendored or tooling matches (--all)"
-            )
-    # Docs and build files are the best entry points for "how does X work",
-    # but they rarely rank first. Collect them before trimming.
-    for r in res.rows:
-        if (
-            r.line
-            and DOC_BUILD.search(r.path)
-            and not re.match(r"\.|.*/\.", r.path)  # skip .agents/, .github/, ...
-            and r.path not in res.start
-        ):
-            res.start.append(r.path)
-    res.start = res.start[:3]
-    res.rows = res.rows[:limit]
     return res
 
 
@@ -779,27 +689,6 @@ def _flag_rows(engine: str, term: str, limit: int) -> EngineResult:
     return res
 
 
-def print_flags(results: list[EngineResult]) -> None:
-    for i, res in enumerate(results):
-        if i:
-            sys.stdout.write("\n")
-        path = FLAG_FILES[res.engine]
-        head = paint("== " + res.engine, "bold", "cyan") + " " + paint(path, "dim")
-        if res.error:
-            sys.stdout.write(f"{head}  {paint('error: ' + res.error, 'red')}\n")
-            continue
-        sys.stdout.write(head + "\n")
-        for msg in res.notes:
-            sys.stdout.write(paint(f"   note: {msg}", "dim") + "\n")
-        width = max((len(r.text) for r in res.rows), default=0)
-        for r in res.rows:
-            name = paint(r.text.ljust(width), "green")
-            status = r.extra["status"]
-            if r.kind == "setting":
-                status = paint("(setting) ", "dim") + status
-            sys.stdout.write(f"{name}  {status}  {paint(':' + str(r.line), 'dim')}\n")
-
-
 # ---------------------------------------------------------------------------
 # Commit history (compare --news, --history) via GitHub and Grimoire
 # ---------------------------------------------------------------------------
@@ -929,12 +818,11 @@ def path_history(engine: str, path: str, since: str, n: int) -> list[Row]:
     ]
 
 
-def news_engine(
-    engine: str, term: str, user_path: str | None, since: str, limit: int
-) -> EngineResult:
+def news_engine(backend: Backend, term: str, since: str, limit: int) -> EngineResult:
+    engine, user_path = backend.engine, backend.user_path
     res = EngineResult(engine)
     if user_path:
-        rows = path_history(engine, user_path, since, 100)
+        rows = backend.history(user_path, since, 100)
         if term != "*":
             rows = [r for r in rows if term.lower() in r.text.lower()]
         res.rows = rows[:limit]
@@ -1109,41 +997,6 @@ def spec_members(results: list[EngineResult]) -> tuple[str, list[str]]:
                 continue
             return path, idl_members(block)
     return "", []
-
-
-def print_idl(results: list[EngineResult], spec_path: str, spec: list[str]) -> None:
-    for res in results:
-        head = paint("== " + res.engine, "bold", "cyan")
-        if res.error:
-            sys.stdout.write(f"{head}  {paint('error: ' + res.error, 'red')}\n")
-            continue
-        sys.stdout.write(f"{head}  {paint(res.summary, 'dim')}\n")
-        for r in res.rows:
-            sys.stdout.write(f"{paint(r.location(), 'green')}: {r.text}\n")
-    engines = [r for r in results if not r.error]
-    names: list[str] = list(spec)
-    for res in engines:
-        names += [m for m in res.data.get("members", []) if m not in names]
-    if not names:
-        return
-    cols = (["spec"] if spec else []) + [r.engine for r in engines]
-    width = max(len(n) for n in names)
-    sys.stdout.write("\n" + paint("member".ljust(width), "bold"))
-    sys.stdout.write("  " + "  ".join(c.ljust(6) for c in cols) + "\n")
-    for n in names:
-        marks = (["yes" if n in spec else "-"] if spec else []) + [
-            "yes" if n in r.data.get("members", []) else "-" for r in engines
-        ]
-        differs = len(set(marks)) > 1
-        cells = "  ".join(
-            paint(m.ljust(6), "green" if m == "yes" else "red")
-            if differs
-            else m.ljust(6)
-            for m in marks
-        )
-        sys.stdout.write(f"{n.ljust(width)}  {cells}\n")
-    if spec:
-        sys.stdout.write(paint(f"\nspec column: {spec_path}", "dim") + "\n")
 
 
 # ---------------------------------------------------------------------------
@@ -1391,76 +1244,6 @@ def brief(term: str, engines: list[str], limit: int) -> dict[str, dict]:
         }
 
 
-def print_brief(term: str, parts: dict[str, dict]) -> None:
-    out = [f"# {term} across engines", ""]
-    spec_path, spec = spec_members([p["idl"] for p in parts.values() if "idl" in p])
-    for engine, sections in parts.items():
-        out.append(f"## {engine}")
-        for part, res in sections.items():
-            label = part.capitalize()
-            if res.error:
-                out.append(f"- **{label}:** error: {res.error}")
-                continue
-            if part == "flags":
-                items = [
-                    f"`{r.text}` {r.extra['status']} ([source]({r.url}))"
-                    for r in res.rows[:5]
-                ]
-                out.append("- **Flags:** " + ("; ".join(items) or "no matching flag"))
-            elif part == "idl":
-                out.append(f"- **IDL:** {res.summary}")
-                out += [f"  - [`{r.location()}`]({r.url}) `{r.text}`" for r in res.rows]
-            else:
-                out.append(f"- **{label}:**" + ("" if res.rows else " none found"))
-                out += [
-                    f"  - [`{r.location()}`]({r.url})"
-                    + (f" `{r.text[:80]}`" if r.text else "")
-                    for r in res.rows[:5]
-                ]
-        out.append("")
-    idl_res = [p["idl"] for p in parts.values() if "idl" in p and not p["idl"].error]
-    names = list(spec)
-    for res in idl_res:
-        names += [m for m in res.data.get("members", []) if m not in names]
-    if names:
-        cols = (["spec"] if spec else []) + [r.engine for r in idl_res]
-        out += ["## IDL members", "", "| member | " + " | ".join(cols) + " |"]
-        out.append("|---" * (len(cols) + 1) + "|")
-        for n in names:
-            marks = (["yes" if n in spec else "-"] if spec else []) + [
-                "yes" if n in r.data.get("members", []) else "-" for r in idl_res
-            ]
-            out.append(f"| `{n}` | " + " | ".join(marks) + " |")
-        if spec_path:
-            out += ["", f"Spec column from `{spec_path}` (WPT's copy of the spec IDL)."]
-    sys.stdout.write("\n".join(out).rstrip() + "\n")
-
-
-def brief_json(term: str, parts: dict[str, dict]) -> dict:
-    spec_path, spec = spec_members([p["idl"] for p in parts.values() if "idl" in p])
-    return {
-        "query": {"text": term, "type": "brief"},
-        "spec_idl": {"path": spec_path, "members": spec} if spec_path else None,
-        "engines": {
-            e: {
-                part: {
-                    "results": [r.as_dict() for r in res.rows],
-                    "error": res.error,
-                    "notes": res.notes,
-                    "summary": res.summary,
-                    **(
-                        {"members": res.data.get("members", [])}
-                        if part == "idl"
-                        else {}
-                    ),
-                }
-                for part, res in sections.items()
-            }
-            for e, sections in parts.items()
-        },
-    }
-
-
 # ---------------------------------------------------------------------------
 # Commands
 # ---------------------------------------------------------------------------
@@ -1478,6 +1261,64 @@ def parse_engines(spec: str) -> list[str]:
 
 
 MODES = ("defs", "find", "flag", "news", "history", "idl", "spec", "wpt", "brief")
+
+
+@dataclass(frozen=True)
+class RemoteBackend:
+    engine: str
+    path: str = ""
+    user_path: str | None = None
+    capabilities = frozenset({"search", "find", "read", "list_dir", "history", "defs"})
+
+    def search(
+        self, q: Query, limit: int, defs: bool = False, show_all: bool = True
+    ) -> EngineResult:
+        return search_engine(self.engine, q, self.path, limit, defs, show_all)
+
+    def find(self, name: str, limit: int, show_all: bool = True) -> EngineResult:
+        return find_engine(self.engine, name, self.path, limit, show_all)
+
+    def read(self, path: str, ref: str | None = None) -> list[str]:
+        if self.engine == "gecko":
+            return gecko_cat(path, ref)
+        if self.engine == "webkit":
+            return webkit.fetch_file_contents(path, ref)
+        return chromium.fetch_file_contents(path, ref or "refs/heads/main")
+
+    def list_dir(self, path: str, ref: str | None = None) -> list[tuple[str, str]]:
+        if self.engine == "gecko":
+            return gecko_ls(path, ref)
+        if self.engine == "webkit":
+            return [
+                (name, "dir" if directory else "file")
+                for name, directory in webkit.fetch_tree(path, ref)
+            ]
+        return chromium.fetch_directory(path, ref or "refs/heads/main")
+
+    def history(self, path: str, since: str, limit: int) -> list[Row]:
+        return path_history(self.engine, path, since, limit)
+
+
+def execute_mode(backend: Backend, request: Request) -> EngineResult:
+    mode, raw, limit = request.mode, request.raw, request.limit
+    e = backend.engine
+    if mode in ("search", "defs", "spec"):
+        return backend.search(request.query, limit, mode == "defs", request.show_all)
+    if mode == "find":
+        return backend.find(raw, limit, request.show_all)
+    if mode == "flag":
+        return flag_engine(e, raw, limit)
+    if mode == "news":
+        return run_engine(
+            partial(news_engine, backend, raw, request.since, limit), e, limit, True
+        )
+    if mode == "history":
+        return run_engine(partial(history_engine, e, raw), e, limit, True)
+    if mode == "idl":
+        return run_engine(partial(idl_engine, e, raw), e, limit, True)
+    if mode == "wpt":
+        return run_engine(partial(wpt_engine, e, raw, limit), e, limit, True)
+    raise ValueError(f"Unsupported mode: {mode}")
 
 
 def cmd_compare(argv: list[str]) -> int:
@@ -1534,34 +1375,18 @@ def cmd_compare(argv: list[str]) -> int:
 
     if mode == "brief":
         parts = brief(raw, engines, min(limit, 5))
+        spec_path, spec = spec_members([p["idl"] for p in parts.values() if "idl" in p])
         if opts.json:
-            write_json(brief_json(raw, parts))
+            write_json(brief_json(raw, parts, spec_path, spec))
         else:
-            print_brief(raw, parts)
+            print_brief(raw, parts, spec_path, spec)
         return 0
 
-    def job(e: str) -> EngineResult:
-        if mode in ("search", "defs", "spec"):
-            return search_engine(e, q, paths[e], limit, mode == "defs", show_all)
-        if mode == "find":
-            return find_engine(e, raw, paths[e], limit, show_all)
-        if mode == "flag":
-            return flag_engine(e, raw, limit)
-        if mode == "news":
-            return run_engine(
-                partial(news_engine, e, raw, user_paths[e], since, limit),
-                e,
-                limit,
-                True,
-            )
-        if mode == "history":
-            return run_engine(partial(history_engine, e, raw), e, limit, True)
-        if mode == "idl":
-            return run_engine(partial(idl_engine, e, raw), e, limit, True)
-        return run_engine(partial(wpt_engine, e, raw, limit), e, limit, True)
-
-    with ThreadPoolExecutor(max_workers=len(engines)) as pool:
-        results = list(pool.map(job, engines))
+    request = Request(mode, raw, q, limit, show_all, since)
+    backends: list[Backend] = [
+        RemoteBackend(e, paths[e], user_paths[e]) for e in engines
+    ]
+    results = compare(backends, request, execute_mode)
 
     for res in results:
         if (
@@ -1577,29 +1402,9 @@ def cmd_compare(argv: list[str]) -> int:
 
     spec_path, spec = spec_members(results) if mode == "idl" else ("", [])
     if opts.json:
-        out = {
-            "query": {"text": q.text if mode != "spec" else raw, "type": mode},
-            "results": [r.as_dict() for res in results for r in res.rows],
-            "errors": {res.engine: res.error for res in results if res.error},
-            "notes": {res.engine: res.notes for res in results if res.notes},
-        }
-        if mode in ("search", "defs"):
-            out["query"].update(mode=q.mode, case=q.case)
-            out["start"] = {res.engine: res.start for res in results if res.start}
-        if mode == "spec":
-            out["query"]["regex"] = q.text
-        if any(res.summary for res in results):
-            out["summary"] = {res.engine: res.summary for res in results if res.summary}
-        if mode == "idl":
-            out["members"] = {
-                res.engine: res.data.get("members", []) for res in results
-            }
-            if spec_path:
-                out["members"]["spec"] = spec
-                out["spec_idl"] = spec_path
-        write_json(out)
+        write_json(comparison_json(mode, raw, q, results, spec_path, spec))
     elif mode == "flag":
-        print_flags(results)
+        print_flags(results, FLAG_FILES)
     elif mode == "idl":
         print_idl(results, spec_path, spec)
     else:
@@ -1607,39 +1412,6 @@ def cmd_compare(argv: list[str]) -> int:
             results, paths if mode in ("search", "defs", "find", "spec") else {}
         )
     return 0 if any(not r.error for r in results) else 1
-
-
-def print_compare(results: list[EngineResult], paths: dict[str, str]) -> None:
-    for i, res in enumerate(results):
-        if i:
-            sys.stdout.write("\n")
-        scope = paths.get(res.engine, "")
-        scope = f" {paint(scope + '/', 'dim')}" if scope else ""
-        if res.error:
-            status = paint(f"error: {res.error}", "red")
-        elif res.summary:
-            status = paint(res.summary, "dim")
-        else:
-            n = len(res.rows)
-            status = paint(f"{n} result{'s' if n != 1 else ''}", "dim")
-        sys.stdout.write(
-            f"{paint('== ' + res.engine, 'bold', 'cyan')}{scope}  {status}\n"
-        )
-        for msg in res.notes:
-            sys.stdout.write(paint(f"   note: {msg}", "dim") + "\n")
-        if res.start:
-            sys.stdout.write(
-                paint("   start here: ", "dim") + ", ".join(res.start) + "\n"
-            )
-        for r in res.rows:
-            if r.kind in ("commit", "first", "latest"):
-                tag = f"{r.kind:<7}" if r.kind != "commit" else ""
-                sha = paint(r.extra["sha"][:10], "green")
-                who = paint(f"({r.extra['author']})", "dim")
-                sys.stdout.write(f"{tag}{r.extra['date']} {sha} {r.text} {who}\n")
-                continue
-            loc = paint(r.location(), "green")
-            sys.stdout.write(f"{loc}: {r.text}\n" if r.text else f"{loc}\n")
 
 
 def cmd_gecko(argv: list[str]) -> int:
@@ -1769,75 +1541,6 @@ def cmd_chromium(engine: str, argv: list[str]) -> int:
     return call_backend(chromium.main, argv)
 
 
-# Targets that exist in every engine, so an empty answer means a broken backend.
-DOCTOR_FIND = {
-    "gecko": "ResizeObserver.webidl",
-    "blink": "resize_observer_entry",
-    "webkit": "ResizeObserver.h",
-}
-DOCTOR_CAT = {
-    "gecko": "dom/webidl/ResizeObserver.webidl",
-    "blink": "third_party/blink/renderer/core/resize_observer/resize_observer.h",
-    "webkit": "Source/WebCore/page/ResizeObserver.h",
-}
-DOCTOR_CAT_FN = {
-    "gecko": lambda p: gecko_cat(p, None),
-    "blink": chromium.fetch_file_contents,
-    "webkit": webkit.fetch_file_contents,
-}
-
-
-def _doctor_engine(engine: str) -> list[tuple[str, str | None, str]]:
-    """Run search, find and cat; return (check, error or None, detail)."""
-    out: list[tuple[str, str | None, str]] = []
-    path = DEFAULT_PATHS.get(engine, "")
-    q = Query("ResizeObserver", "term")
-    for check, res in (
-        ("search", search_engine(engine, q, path, 1, False)),
-        ("find", find_engine(engine, DOCTOR_FIND[engine], path, 1)),
-    ):
-        if res.error:
-            out.append((check, res.error, ""))
-        elif not res.rows:
-            why = "; ".join(res.notes)
-            msg = "no results for a query that should match"
-            out.append((check, f"{msg} ({why})" if why else msg, ""))
-        else:
-            out.append((check, None, res.rows[0].source))
-    try:
-        lines = DOCTOR_CAT_FN[engine](DOCTOR_CAT[engine])
-        err = None if any(line.strip() for line in lines) else "empty file"
-        out.append(("cat", err, f"{len(lines)} lines"))
-    except BACKEND_ERRORS as exc:
-        out.append(("cat", str(exc), ""))
-    return out
-
-
-def cmd_doctor() -> int:
-    ok = True
-    py = sys.version_info
-    sys.stdout.write(f"{'python':<15} {py.major}.{py.minor}.{py.micro}\n")
-    cli = find_searchfox_cli()
-    sys.stdout.write(
-        f"{'searchfox-cli':<15} "
-        + (paint(cli, "green") if cli else paint("missing (optional)", "dim"))
-        + "\n"
-    )
-    sys.stdout.write("\nlive check (search, find, cat per engine)\n")
-    with ThreadPoolExecutor(max_workers=len(ENGINES)) as pool:
-        results = list(pool.map(_doctor_engine, ENGINES))
-    for engine, checks in zip(ENGINES, results, strict=True):
-        for check, err, detail in checks:
-            if err:
-                ok = False
-                status = paint(f"FAIL {err}", "red")
-            else:
-                status = paint("ok", "green") + (f" ({detail})" if detail else "")
-            sys.stdout.write(f"  {engine:<8} {check:<7} {status}\n")
-    return 0 if ok else 1
-
-
-# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -1858,7 +1561,7 @@ Commands:
   compare --wpt <test>     Each engine's expectations for a WPT test
   compare --news <term>    Recent commits per engine (--since 2w)
   compare --brief <name>   One page: flags, files, definitions, IDL
-  doctor                   Check that each backend is reachable
+  doctor [--verbose|--json]  Check backend health, timing and fallback use
   version                  Print the version
 
 Aliases: firefox=gecko, chrome=chromium, safari=webkit.
@@ -1966,7 +1669,11 @@ def main(argv: list[str]) -> int:
     if cmd == "compare":
         return cmd_compare(rest)
     if cmd == "doctor":
-        return cmd_doctor()
+        return cmd_doctor(
+            rest,
+            [RemoteBackend(e, DEFAULT_PATHS.get(e, "")) for e in ENGINES],
+            find_searchfox_cli(),
+        )
     if cmd == "gecko":
         return cmd_gecko(rest)
     if cmd == "webkit":

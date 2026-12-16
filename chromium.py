@@ -19,11 +19,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Generator
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, TextIO
 
 import webkit
-from cross_engine_common import RemoteFileNotFound, positive_limit
+from cross_engine_common import RemoteFileNotFound, positive_limit, record_backend
 
 # ---------------------------------------------------------------------------
 # Types
@@ -75,14 +76,22 @@ REPO = os.environ.get("CR_SEARCH_REPO", "chromium/src")
 PATH_PREFIX = ""
 
 
-def set_scope(project: str, repo: str, path_prefix: str = "") -> None:
-    global PROJECT, REPO, PATH_PREFIX
-    PROJECT, REPO = project, repo
-    PATH_PREFIX = path_prefix.strip("/") + "/" if path_prefix.strip("/") else ""
+@dataclass(frozen=True)
+class Scope:
+    project: str
+    repo: str
+    prefix: str = ""
+
+
+_cli_scope = ContextVar[Scope | None]("chromium_scope", default=None)
+
+
+def scope() -> Scope:
+    return _cli_scope.get() or Scope(PROJECT, REPO, PATH_PREFIX)
 
 
 def repository_scope() -> dict[str, Any]:
-    return {"root": {"ossProject": PROJECT, "repositoryName": REPO}}
+    return {"root": {"ossProject": scope().project, "repositoryName": scope().repo}}
 
 
 def random_id() -> str:
@@ -121,7 +130,7 @@ def build_payload(
             "numberOfContextLines": 1,
             "pageSize": min(page_size, 100),
             "pageToken": page_token,
-            "pathPrefix": PATH_PREFIX,
+            "pathPrefix": scope().prefix,
             "repositoryScope": repository_scope(),
             "retrieveMultibranchResults": True,
             "savedQuery": "",
@@ -263,8 +272,8 @@ def _grimoire_history(path: str, ref: str, limit: int) -> list[dict[str, Any]]:
             "logForPathWithPagination": "true",
             "maxLogEntries": str(limit),
             "path": path.strip("/"),
-            "repositoryKey.ossProject": PROJECT,
-            "repositoryKey.repositoryName": REPO,
+            "repositoryKey.ossProject": scope().project,
+            "repositoryKey.repositoryName": scope().repo,
             "starts": ref,
         }
     )
@@ -273,7 +282,7 @@ def _grimoire_history(path: str, ref: str, limit: int) -> list[dict[str, Any]]:
 
 def fetch_repositories() -> list[dict[str, Any]]:
     data = batch_get(
-        f"/v1/ossProjects/{urllib.parse.quote(PROJECT)}?multibranchEnabled=true"
+        f"/v1/ossProjects/{urllib.parse.quote(scope().project)}?multibranchEnabled=true"
     )
     return data.get("repositories", [])
 
@@ -285,7 +294,7 @@ def fetch_repositories() -> list[dict[str, Any]]:
 
 def build_source_root(ref: str = "refs/heads/main") -> list[Any]:
     return [
-        [None, REPO, None, None, PROJECT],
+        [None, scope().repo, None, None, scope().project],
         None,
         ref,
         ref,
@@ -338,7 +347,7 @@ def build_suggest_payload(
         "suggestOptions": {
             "enableDiagnostics": False,
             "maxSuggestions": max_suggestions,
-            "pathPrefix": PATH_PREFIX,
+            "pathPrefix": scope().prefix,
             "repositoryScope": repository_scope(),
             "retrieveMultibranchResults": True,
             "savedQuery": "",
@@ -578,7 +587,11 @@ _notes = threading.local()
 
 
 def _can_fall_back() -> bool:
-    return FALLBACK != "off" and PROJECT == "chromium" and REPO == "chromium/src"
+    return (
+        FALLBACK != "off"
+        and scope().project == "chromium"
+        and scope().repo == "chromium/src"
+    )
 
 
 def _use_mirror() -> bool:
@@ -591,6 +604,7 @@ def _mark_down(exc: Exception) -> None:
 
 
 def _note(what: str) -> None:
+    record_backend("github-mirror", fallback=True)
     why = "CR_SEARCH_FALLBACK=always" if FALLBACK == "always" else "401"
     msg = f"source.chromium.org: {why}; {what}"
     notes = _notes.__dict__.setdefault("items", [])
@@ -676,8 +690,8 @@ def translate_query(query: str) -> tuple[str, bool]:
 def _sg_query(query: str, extra: str, count: int) -> str:
     body, force_case = translate_query(query)
     parts = [f"repo:^{re.escape(MIRROR_SG_REPO)}$", extra]
-    if PATH_PREFIX:
-        parts.append(f"file:^{re.escape(PATH_PREFIX)}")
+    if scope().prefix:
+        parts.append(f"file:^{re.escape(scope().prefix)}")
     if force_case and "case:" not in body:
         parts.append("case:yes")
     parts += [body, f"count:{count}"]
@@ -929,7 +943,7 @@ class Spinner:
 
 
 def file_url(path: str) -> str:
-    return f"https://source.chromium.org/{PROJECT}/{REPO}/+/main:{path}"
+    return f"https://source.chromium.org/{scope().project}/{scope().repo}/+/main:{path}"
 
 
 def line_url(path: str, line: int) -> str:
@@ -1454,9 +1468,11 @@ Examples:
 
 def main(argv: list[str]) -> None:
     take_fallback_notes()
+    token = _cli_scope.set(None)
     try:
         _main(argv)
     finally:
+        _cli_scope.reset(token)
         for note in take_fallback_notes():
             sys.stderr.write(style(f"note: {note}", "dim") + "\n")
 
@@ -1473,8 +1489,8 @@ def _main(argv: list[str]) -> None:
     parser.add_argument("--json", nargs="?", const="", default=None, dest="json_fields")
     parser.add_argument("--ref", default=None)
     parser.add_argument("-n", "--number", action="store_true")
-    parser.add_argument("--project", default=PROJECT)
-    parser.add_argument("--repo", default=REPO)
+    parser.add_argument("--project", default=scope().project)
+    parser.add_argument("--repo", default=scope().repo)
     parser.add_argument("--path", default="")
     parser.add_argument("--no-color", action="store_true")
     parser.add_argument("-h", "--help", action="store_true")
@@ -1486,7 +1502,8 @@ def _main(argv: list[str]) -> None:
 
     if opts.no_color:
         set_no_color(True)
-    set_scope(opts.project, opts.repo, opts.path)
+    path = opts.path.strip("/")
+    _cli_scope.set(Scope(opts.project, opts.repo, path + "/" if path else ""))
     as_json = opts.json_fields is not None
     ref = opts.ref or "refs/heads/main"
 

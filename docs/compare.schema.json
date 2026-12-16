@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "cross-engine compare v1",
+  "type": "object",
+  "required": ["schema_version", "query"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "query": {
+      "type": "object",
+      "required": ["type", "text"],
+      "properties": {
+        "type": {"type": "string"},
+        "text": {"type": "string"},
+        "mode": {"type": "string"},
+        "case": {"type": "boolean"},
+        "regex": {"type": "string"}
+      }
+    }
+  },
+  "if": {"properties": {"query": {"properties": {"type": {"const": "brief"}}}}},
+  "then": {
+    "required": ["engines", "spec_idl"],
+    "properties": {
+      "engines": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "required": ["flags", "files", "definitions"],
+          "additionalProperties": {"$ref": "#/$defs/section"}
+        }
+      },
+      "spec_idl": {
+        "type": ["null", "object"],
+        "required": ["path", "members"],
+        "properties": {"path": {"type": "string"}, "members": {"$ref": "#/$defs/strings"}}
+      }
+    }
+  },
+  "else": {
+    "required": ["results", "errors", "notes"],
+    "properties": {
+      "results": {"$ref": "#/$defs/rows"},
+      "errors": {"$ref": "#/$defs/messages"},
+      "summary": {"$ref": "#/$defs/messages"},
+      "notes": {"$ref": "#/$defs/lists"},
+      "members": {"$ref": "#/$defs/lists"},
+      "start": {"$ref": "#/$defs/lists"},
+      "spec_idl": {"type": "string"}
+    }
+  },
+  "$defs": {
+    "strings": {"type": "array", "items": {"type": "string"}},
+    "messages": {"type": "object", "additionalProperties": {"type": "string"}},
+    "lists": {"type": "object", "additionalProperties": {"$ref": "#/$defs/strings"}},
+    "section": {
+      "type": "object",
+      "required": ["results", "error", "notes", "summary"],
+      "properties": {
+        "results": {"$ref": "#/$defs/rows"},
+        "error": {"type": ["null", "string"]},
+        "notes": {"$ref": "#/$defs/strings"},
+        "summary": {"type": "string"},
+        "members": {"$ref": "#/$defs/strings"}
+      }
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["engine", "path", "line", "text", "url", "source"],
+        "properties": {
+          "engine": {"type": "string"},
+          "path": {"type": "string"},
+          "line": {"type": "integer", "minimum": 0},
+          "text": {"type": "string"},
+          "url": {"type": "string"},
+          "source": {"type": "string"},
+          "kind": {"type": "string"}
+        }
+      }
+    }
+  }
+}

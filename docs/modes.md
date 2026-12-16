@@ -47,3 +47,13 @@ Read this before changing a backend or a `compare` mode.
 - `--wpt`: `wpt_engine` first checks that the test exists in the engine's WPT copy, then
   reads Gecko meta `.ini`, Blink/WebKit `TestExpectations` and `-expected.txt` baselines.
 - `--brief`: runs flags, find, defs and IDL per engine in one thread pool.
+
+## Request and output boundaries
+
+A frozen Request and scoped Backend instances feed the ordered comparison pool.
+RemoteBackend delegates to existing clients. Standalone Chromium commands use
+a context-local Scope, restored on exit. The process-wide Chromium outage flag
+still applies to chromium/src. Use query-level filters in compare workers.
+The renderers emit [v1 comparison JSON](compare.schema.json), including a
+distinct brief shape. Doctor records routing and index metadata in a per-probe
+context, without making extra network requests.

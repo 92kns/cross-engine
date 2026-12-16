@@ -1,0 +1,146 @@
+"""Shared result types, backend contract and independent engine execution."""
+
+import re
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from http.client import HTTPException
+from typing import Protocol
+
+import chromium
+
+SCHEMA_VERSION = 1
+BACKEND_ERRORS = (RuntimeError, ValueError, OSError, HTTPException)
+DOC_BUILD = re.compile(
+    r"\.(md|rst)$|(^|/)docs?/|(^|/)(BUILD\.gn|moz\.build|CMakeLists\.txt)$"
+    r"|\.(gni|configure|xcconfig|cmake|mozbuild)$"
+)
+
+
+@dataclass
+class Row:
+    engine: str
+    path: str
+    line: int  # 0 for file-name matches
+    text: str
+    url: str
+    source: str
+    kind: str | None = None
+    vendored: bool = False
+    extra: dict | None = None  # mode-specific fields, e.g. a flag's status
+
+    def as_dict(self) -> dict:
+        d = {
+            "engine": self.engine,
+            "path": self.path,
+            "line": self.line,
+            "text": self.text,
+            "url": self.url,
+            "source": self.source,
+        }
+        if self.kind:
+            d["kind"] = self.kind
+        if self.extra:
+            d.update(self.extra)
+        return d
+
+    def location(self) -> str:
+        return f"{self.path}:{self.line}" if self.line else self.path
+
+
+@dataclass
+class EngineResult:
+    engine: str
+    rows: list[Row] = field(default_factory=list)
+    error: str | None = None
+    notes: list[str] = field(default_factory=list)
+    summary: str = ""  # one-line verdict, e.g. for --wpt
+    start: list[str] = field(default_factory=list)  # docs/build hits (search)
+    data: dict = field(default_factory=dict)  # mode-specific, e.g. IDL members
+
+
+@dataclass(frozen=True)
+class Query:
+    text: str
+    mode: str  # "term", "phrase" or "regex"
+    case: bool = False
+
+
+class Backend(Protocol):
+    """An engine bound to one request's search scope. File paths are repo-relative."""
+
+    @property
+    def engine(self) -> str: ...
+    @property
+    def path(self) -> str: ...
+    @property
+    def user_path(self) -> str | None: ...
+    @property
+    def capabilities(self) -> frozenset[str]: ...
+    def search(
+        self, q: Query, limit: int, defs: bool = False, show_all: bool = True
+    ) -> EngineResult: ...
+    def find(self, name: str, limit: int, show_all: bool = True) -> EngineResult: ...
+    def read(self, path: str, ref: str | None = None) -> list[str]: ...
+    def list_dir(self, path: str, ref: str | None = None) -> list[tuple[str, str]]: ...
+    def history(self, path: str, since: str, limit: int) -> list[Row]: ...
+
+
+@dataclass(frozen=True)
+class Request:
+    mode: str
+    raw: str
+    query: Query
+    limit: int
+    show_all: bool
+    since: str = ""
+
+
+def compare(
+    backends: list[Backend],
+    request: Request,
+    execute: Callable[[Backend, Request], EngineResult],
+) -> list[EngineResult]:
+    """Keep results ordered even when engines finish out of order."""
+    with ThreadPoolExecutor(max_workers=len(backends)) as pool:
+        return list(pool.map(lambda backend: execute(backend, request), backends))
+
+
+def run_engine(
+    job: Callable[[], EngineResult], engine: str, limit: int, show_all: bool
+) -> EngineResult:
+    """Run one engine's job, turn failures into an error, and trim the rows."""
+    chromium.take_fallback_notes()  # drop leftovers from this pool thread
+    try:
+        res = job()
+    except TimeoutError:
+        return EngineResult(engine, error="timed out")
+    except BACKEND_ERRORS as exc:
+        return EngineResult(engine, error=str(exc))
+    fallback = chromium.take_fallback_notes()
+    if fallback:
+        res.notes += fallback
+        for r in res.rows:
+            if r.source == "grimoire":
+                r.source = "github-mirror"
+    if not show_all:
+        kept = [r for r in res.rows if not r.vendored]
+        hidden = len(res.rows) - len(kept)
+        res.rows = kept
+        if hidden:
+            res.notes.append(
+                f"hid {hidden} third-party, vendored or tooling matches (--all)"
+            )
+    # Docs and build files are the best entry points for "how does X work",
+    # but they rarely rank first. Collect them before trimming.
+    for r in res.rows:
+        if (
+            r.line
+            and DOC_BUILD.search(r.path)
+            and not re.match(r"\.|.*/\.", r.path)  # skip .agents/, .github/, ...
+            and r.path not in res.start
+        ):
+            res.start.append(r.path)
+    res.start = res.start[:3]
+    res.rows = res.rows[:limit]
+    return res

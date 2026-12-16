@@ -119,8 +119,12 @@ These use GitHub's commit search on `mozilla-firefox/firefox`, `chromium/chromiu
 
 #### --json
 
+Comparison output follows [schema version 1](docs/compare.schema.json).
+Consumers should tolerate new optional fields. Single-engine commands keep their native output.
+
 ```json
 {
+  "schema_version": 1,
   "query": {"text": "scrollend", "type": "search", "mode": "term", "case": false},
   "results": [
     {"engine": "gecko", "path": "...", "line": 117, "text": "...", "url": "...",
@@ -133,7 +137,7 @@ These use GitHub's commit search on `mozilla-firefox/firefox`, `chromium/chromiu
 }
 ```
 
-`type` is the mode. `line` is 0 for file-name matches and commits. `kind` says what a row is (a searchfox label, `flag`, `setting`, `idl`, `commit`, `metadata`, `expectation`, `baseline`, ...). Modes add fields: `flag`/`value`/`status` for `--flag`, `sha`/`date`/`author`/`subject` for commits, and `members` per engine for `--idl`. `--brief --json` returns `{query, spec_idl, engines: {engine: {flags, files, definitions, idl}}}`.
+`type` is the mode. `line` is 0 for file-name matches and commits. `kind` says what a row is (a searchfox label, `flag`, `setting`, `idl`, `commit`, `metadata`, `expectation`, `baseline`, ...). Modes add fields: `flag`/`value`/`status` for `--flag`, `sha`/`date`/`author`/`subject` for commits, and `members` per engine for `--idl`. `--brief --json` returns `{schema_version, query, spec_idl, engines: {engine: {flags, files, definitions, idl}}}`.
 
 ### Using it from an agent
 
@@ -176,6 +180,14 @@ cross-engine webkit sym RenderBox --kind class
 All three indexes track main, so line numbers can differ by a few hours of commits. searchfox and source.chromium.org are usually hours fresh. webkit falls back to Sourcegraph, which can be days behind, and prints a note when it does.
 
 When source.chromium.org answers 401 (it has since late November 2026), chromium/blink switch to mirrors and print a note: search and find use Sourcegraph's `github.com/chromium/chromium` (slower, 10-30 s a query; `symbol:`, `usage:`, `class:` and `function:` become regex approximations), cat uses raw.githubusercontent.com, ls uses Gitiles, and log uses the GitHub commits API (60 requests an hour, or set `GITHUB_TOKEN`). Only the default chromium/src repo has a fallback. Older revisions: `chromium cat|ls|log --ref <ref>` and `webkit search|cat|ls --ref <ref>`.
+
+## Backend diagnostics
+
+`cross-engine doctor --verbose` shows the backend, elapsed time, fallback use,
+and index timestamp when the provider reports it. `doctor --json` returns the
+same diagnostics as a checks array, with durations in milliseconds and null
+for unavailable timestamps. An empty probe or failed check exits nonzero.
+A working mirror counts as available.
 
 ## Config
 

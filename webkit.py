@@ -26,7 +26,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cross_engine_common import RemoteFileNotFound, positive_limit
+from cross_engine_common import (
+    RemoteFileNotFound,
+    positive_limit,
+    record_backend,
+    record_index_fetch,
+)
 
 # ---------------------------------------------------------------------------
 # Config
@@ -190,6 +195,9 @@ def _staleness(matches: list[dict[str, Any]], repo: str) -> str | None:
         fetched = datetime.fromisoformat(max(stamps).replace("Z", "+00:00"))
     except ValueError:
         return None
+    if fetched.tzinfo is None:
+        return None
+    record_index_fetch(fetched.isoformat())
     hours = (datetime.now(UTC) - fetched).total_seconds() / 3600
     if hours < STALE_AFTER_HOURS:
         return None
@@ -334,6 +342,7 @@ def fetch_file_contents(path: str, ref: str | None = None) -> list[str]:
         ref = _safe_ref(ref)
     data = _github_raw(path, ref)
     if data is None:
+        record_backend("sourcegraph", fallback=True)
         data = _sourcegraph_raw(path, ref)
     return decode_text(data, path)
 
@@ -760,6 +769,7 @@ def search_files(
                 "no searchfox results; checking Sourcegraph (older index)"
             )
 
+    record_backend("sourcegraph", fallback=plan is not None)
     res = stream_search(
         scoped_query(query, ref, limit), display=limit * 3, context_lines=context_lines
     )

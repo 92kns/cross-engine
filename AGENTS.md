@@ -5,13 +5,15 @@
     Based on jclay/chromium-search (MIT); keep its header and the LICENSE line.
   - `webkit.py`: WebKit client and CLI (searchfox wubkat first, Sourcegraph fallback,
     GitHub raw for cat).
-  - `tests/test_offline.py`: offline tests (mocked HTTP).
+  - `cross_engine_core.py`: backend protocol, requests, results and execution.
+  - `cross_engine_output.py` and `cross_engine_doctor.py`: rendering and diagnostics.
+  - `tests/test_*.py`: offline tests (mocked HTTP).
 - Backend and compare-mode internals: `docs/modes.md`. Read it before changing either.
 - `chromium.py` vs upstream (fork at `~/perf/chromium-search`): adds ls/log/repos,
   `--project/--repo/--path`, `main(argv)`/`search_all`/`fetch_history` for compare, and
   `_send_batch` error handling; drops the Windows console setup.
 - `compare` calls `chromium.search_all` and `webkit.search_files` from threads. Use a
-  `file:^dir/` filter there: `chromium.set_scope()` sets module globals.
+  `file:^dir/` filter there. Standalone Chromium scope is context-local.
 - Grimoire `/batch` calls return 200 with the real status inside. `_send_batch` raises on
   inner errors and retries 401s with a fresh request; `CR_SEARCH_DEBUG=1` prints the raw
   envelope. Look at that before guessing at a failure.
