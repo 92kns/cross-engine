@@ -14,7 +14,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 
-from cross_engine_common import ENGINES, ONLINE_ONLY, VERSION
+from cross_engine_common import ENGINES, ONLINE_ONLY, VERSION, PublicNote
 from cross_engine_common import MODES as COMPARE_MODES
 
 PROTOCOL = "2025-06-18"
@@ -23,6 +23,8 @@ MAX_TEXT = 2048
 MODES = ("search", *COMPARE_MODES)
 MAX_REPLY = 3 * 1024 * 1024
 MAX_EXCERPT = 600
+EOF_GRACE = 1.0
+PUBLIC_ERROR = "Engine unavailable or request unsupported"
 DESCRIPTIONS = {
     "compare": "Compare engine evidence in the selected mode (default search).",
     "search": "Search browser engine source code.",
@@ -215,6 +217,15 @@ def _validate(name, arguments, tools=TOOLS):
     _require(arguments.get("end_line", sys.maxsize) >= arguments.get("start_line", 1))
 
 
+def _public_notes(notes):
+    return list(
+        dict.fromkeys(
+            n.value if isinstance(n, PublicNote) else "Additional diagnostics omitted"
+            for n in notes
+        )
+    )
+
+
 def _public(data):
     """Redact service diagnostics after nested jobs have converted errors to data."""
     if isinstance(data, list):
@@ -223,26 +234,17 @@ def _public(data):
         return data
     out = {}
     for k, v in data.items():
-        if k == "errors" and isinstance(v, dict) and "query" in data:
-            out[k] = dict.fromkeys(v, "Engine unavailable or request unsupported")
+        if k == "members" and isinstance(v, dict) and "different" in data:
+            # IDL members can themselves be named "notes" or "errors".
+            out[k] = {member: _public(cells) for member, cells in v.items()}
+        elif k == "errors" and isinstance(v, dict):
+            out[k] = dict.fromkeys(v, PUBLIC_ERROR)
         elif k == "error" and isinstance(v, str) and v:
-            out[k] = "Engine unavailable or request unsupported"
+            out[k] = PUBLIC_ERROR
         elif k == "notes" and isinstance(v, list):
-            out[k] = [
-                "Incomplete evidence"
-                if re.search(
-                    r"(?i)failed|unavailable|error|denied|errno|traceback|timed out"
-                    r"|[a-z]:\\|(?:^|\s)/|partial search:|^GitHub |^web-features: ",
-                    n,
-                )
-                else n
-                for n in v
-            ]
+            out[k] = _public_notes(v)
         elif k == "notes" and isinstance(v, dict):
-            out[k] = {
-                engine: _public({"notes": notes})["notes"]
-                for engine, notes in v.items()
-            }
+            out[k] = {engine: _public_notes(notes) for engine, notes in v.items()}
         elif (
             k == "text"
             and "path" in data
@@ -383,6 +385,8 @@ def _number(value):
 def _child(pipe, execute, params):
     if os.name == "posix":
         os.setsid()
+    # redirect_stdout alone cannot intercept subprocesses or native writes.
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     with pipe:
         pipe.send(_call(params, execute))
 
@@ -395,7 +399,16 @@ class _Workers:
         self.timeout = timeout
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.pending = {}
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
+
+    def shutdown(self):
+        # Short piped calls can finish after stdin closes. Don't wait for a
+        # full provider deadline when a client disconnects mid-search.
+        with self.lock:
+            if not self.lock.wait_for(lambda: not self.pending, timeout=EOF_GRACE):
+                for event in self.pending.values():
+                    event.set()
+        self.pool.shutdown(cancel_futures=True)
 
     def cancel(self, ident):
         if type(ident) in (str, int):
@@ -426,12 +439,13 @@ class _Workers:
                 proc.start()
                 writer.close()
                 try:
-                    while not reader.poll(0.05):
+                    while True:
                         if event.is_set() or time.monotonic() >= deadline:
                             result = _failure("Cancelled or timed out")
                             break
-                    else:
-                        result = reader.recv()
+                        if reader.poll(0.05):
+                            result = reader.recv()
+                            break
                 finally:
                     proc.join(0.1)
                     if proc.is_alive():
@@ -446,6 +460,7 @@ class _Workers:
         finally:
             with self.lock:
                 self.pending.pop(ident, None)
+                self.lock.notify_all()
                 if not event.is_set():
                     _emit({"jsonrpc": "2.0", "id": ident, "result": result})
 
@@ -467,7 +482,7 @@ def cmd_mcp(argv: list[str], execute: Execute, *, local_only=False, timeout=120)
         return _serve(stream, _Session(execute, local_only, worker))
     finally:
         if worker:
-            worker.pool.shutdown()
+            worker.shutdown()
 
 
 def _serve(stream, session):

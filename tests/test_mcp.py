@@ -6,6 +6,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
 
+from cross_engine_common import PublicNote
 from cross_engine_mcp import MAX_LINE, PROTOCOL, cmd_mcp
 
 
@@ -181,6 +182,21 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(failure["result"]["isError"])
         self.assertNotIn("private path", str(failure))
         self.assertIn("result", ping)
+
+    def test_only_public_diagnostics_cross_the_boundary(self):
+        secret = "lookup('/private/secret')"
+        self.execute.return_value = {
+            "notes": {"gecko": [PublicNote.IDL_SEARCH, secret]},
+            "engines": {"gecko": {"idl": {"notes": [secret], "error": secret}}},
+            "checks": [{"notes": [secret], "errors": {"webkit": secret}}],
+            "diff": {"different": [], "members": {"notes": {"gecko": "present"}}},
+        }
+        _, reply = self.session(INIT, READY, call("doctor", source="remote"))
+        self.assertNotIn("secret", str(reply))
+        data = reply["result"]["structuredContent"]
+        self.assertIn(PublicNote.IDL_SEARCH, data["notes"]["gecko"])
+        self.assertEqual(data["diff"], self.execute.return_value["diff"])
+        self.assertEqual(data, json.loads(reply["result"]["content"][0]["text"]))
 
 
 class ServerIntegration(unittest.TestCase):

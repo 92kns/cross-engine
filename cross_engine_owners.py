@@ -8,7 +8,7 @@ import re
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
-from cross_engine_common import REPOS, RemoteFileNotFound
+from cross_engine_common import REPOS, PublicNote, RemoteFileNotFound
 from cross_engine_core import BACKEND_ERRORS, Backend, EngineResult, Query, Row
 
 MAX_READS = 12
@@ -24,7 +24,7 @@ def _safe(path):
     )
 
 
-def _resolve(backend: Backend, raw: str) -> tuple[str, list[str]]:
+def _resolve(backend: Backend, raw: str, result: EngineResult) -> tuple[str, list[str]]:
     if not _safe(raw):
         raise ValueError("expected a feature or repository-relative path")
     if "/" in raw:
@@ -62,11 +62,13 @@ def _resolve(backend: Backend, raw: str) -> tuple[str, list[str]]:
             path,
         )
 
-    def choose(rows):
+    def choose(response):
+        if not response.complete:
+            result.incomplete("Incomplete ownership candidate search")
         return sorted(
             (
                 r.path
-                for r in rows
+                for r in response.rows
                 if _safe(r.path)
                 and re.search(
                     r"\.(?:cpp|cc|h|hpp|rs|mm|js|mjs|idl|webidl|c|java|py)$", r.path
@@ -86,12 +88,12 @@ def _resolve(backend: Backend, raw: str) -> tuple[str, list[str]]:
         if not candidate:
             continue
         found = backend.find(candidate, 50, show_all=False)
-        choices = choose(found.rows)
+        choices = choose(found)
         if choices:
             break
     if not choices:
         matches = backend.search(Query(stem, "term"), 25, show_all=False)
-        choices = choose(matches.rows)
+        choices = choose(matches)
         if not choices:
             raise RuntimeError(
                 matches.error or found.error or "no implementation file found"
@@ -100,12 +102,10 @@ def _resolve(backend: Backend, raw: str) -> tuple[str, list[str]]:
 
 
 class _Evidence:
-    def __init__(self, backend: Backend, target: str):
+    def __init__(self, backend: Backend, target: str, result: EngineResult):
         self.backend = backend
         self.target = PurePosixPath(target)
-        self.result = EngineResult(
-            backend.engine, summary=target, data={"target": target}
-        )
+        self.result = result
         self.files = {}
 
     def read(self, path):
@@ -341,10 +341,14 @@ def _contributors(evidence, limit):
 
 
 def owners(backend: Backend, raw: str, limit: int) -> EngineResult:
-    target, alternatives = _resolve(backend, raw.strip())
-    evidence = _Evidence(backend, target)
-    evidence.result.data.update(
-        selection="exact" if "/" in raw else "heuristic", alternatives=alternatives
+    result = EngineResult(backend.engine)
+    target, alternatives = _resolve(backend, raw.strip(), result)
+    evidence = _Evidence(backend, target, result)
+    result.summary = target
+    result.data.update(
+        target=target,
+        selection="exact" if "/" in raw else "heuristic",
+        alternatives=alternatives,
     )
     if alternatives:
         evidence.result.notes.append("Other candidates: " + ", ".join(alternatives))
@@ -354,11 +358,10 @@ def owners(backend: Backend, raw: str, limit: int) -> EngineResult:
         if backend.engine == "gecko":
             _component(evidence)
         _codeowners(evidence)
-    result = evidence.result
     if not any(row.kind in ("owner", "reviewer") for row in result.rows):
-        result.notes.append("No applicable owner or reviewer rule found")
+        result.notes.append(PublicNote.NO_OWNER)
         _contributors(evidence, limit)
     if result.data.get("partial"):
-        result.notes.append("Partial ownership evidence")
+        result.notes.append(PublicNote.OWNERS_PARTIAL)
     result.rows = result.rows[:limit]
     return result

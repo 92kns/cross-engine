@@ -5,6 +5,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from itertools import zip_longest
 
+from cross_engine_common import PublicNote
 from cross_engine_core import (
     BACKEND_ERRORS,
     Backend,
@@ -136,10 +137,8 @@ def perf(
                 failed=bool(response.error),
             )
         )
-        if response.data.get("partial") or len(response.rows) >= sample:
-            result.incomplete(
-                "Search sampled or incomplete. Empty categories are inconclusive."
-            )
+        if not response.complete or len(response.rows) >= sample:
+            result.incomplete(PublicNote.SAMPLED)
         if response.error:
             failures.append(f"{root or engine}: {response.error}")
             continue

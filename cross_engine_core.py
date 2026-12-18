@@ -68,6 +68,15 @@ class EngineResult:
     start: list[str] = field(default_factory=list)  # docs/build hits (search)
     data: dict = field(default_factory=dict)  # mode-specific, e.g. IDL members
 
+    @property
+    def complete(self) -> bool:
+        """Provider coverage is independent of display notes and row limits."""
+        return (
+            self.error is None
+            and not self.data.get("partial")
+            and not self.data.get("spec_partial")
+        )
+
     def incomplete(self, reason: str) -> None:
         self.data["partial"] = True
         if reason not in self.notes:

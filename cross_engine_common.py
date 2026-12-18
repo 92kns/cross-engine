@@ -7,6 +7,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from enum import StrEnum
 
 VERSION = "0.3.0"
 DEFAULT_ENGINES = ("gecko", "blink", "webkit")
@@ -37,6 +38,27 @@ MODES = (
 ONLINE_ONLY = {"interop", "timeline", "bugs", "history"}
 
 
+class PublicNote(StrEnum):
+    """Constant diagnostics safe for MCP. Dynamic provider details stay in the CLI."""
+
+    LOCAL = "local working tree"
+    LOCAL_DEFS = "local definitions are pattern matches"
+    IDL_SEARCH = "Partial IDL search"
+    IDL_COVERAGE = "Partial IDL coverage"
+    SPEC_COVERAGE = "Partial specification coverage"
+    SPEC_UNAVAILABLE = "Specification lookup unavailable"
+    OWNERS_PARTIAL = "Partial ownership evidence"
+    NO_OWNER = "No applicable owner or reviewer rule found"
+    SOURCEGRAPH_PARTIAL = "Sourcegraph returned incomplete results"
+    SAMPLED = "Search sampled or incomplete. Empty categories are inconclusive."
+    WPT_LOCAL = "Checked top-level expectations and the generic baseline only"
+    TIMELINE = "Commit mentions and claims do not establish introduction or rollout."
+    GITHUB_PARTIAL = "GitHub returned incomplete commit results"
+    SEARCHFOX_PARTIAL = "searchfox timed out, results may be partial"
+    FIND_PARTIAL = "searchfox timed out, filename results may be partial"
+    HISTORY_PARTIAL = "History interrupted after a partial page set"
+
+
 _fallback = threading.local()
 
 
@@ -53,6 +75,13 @@ def take_fallback_notes() -> list[str]:
 
 def github_token() -> str | None:
     return os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")
+
+
+def github_incomplete(data: dict) -> bool:
+    """A first search page cannot be empty when GitHub reports matches."""
+    return bool(data.get("incomplete_results")) or (
+        data.get("items") == [] and int(data.get("total_count", 0)) > 0
+    )
 
 
 _partial = ContextVar[list[str] | None]("partial", default=None)

@@ -102,13 +102,18 @@ validates explicit tool arguments and passes data directly to services. Keep
 stdout reserved for JSON-RPC. Never parse tool arguments as command lines.
 Root overrides and --local-only belong to server startup. Real stdio
 requests use bounded worker processes so deadlines and cancellation can stop
-a blocked provider without interrupting protocol input. Never send raw nested
-exception details to clients. See the [roadmap](roadmap.md).
+a blocked provider without interrupting protocol input. After stdin closes,
+allow one second for pending replies, then cancel remaining work. POSIX
+workers run in their own process groups. Only `PublicNote` constants can
+pass through MCP as diagnostic notes. Keep exception details in the CLI.
+See the [roadmap](roadmap.md).
 
 Cache public remote comparisons by request, endpoint, engine and configuration.
 Authenticated and custom source clients bypass result caching. Each provider
 must propagate incomplete results through EngineResult.incomplete or
-mark_partial, including timeouts and skipped searches. Keep fallback
-diagnostics separate from completeness. Cat uses a
+mark_partial, including timeouts and skipped searches. Check the results of
+nested searches before discarding them, especially across worker threads.
+`EngineResult.complete` checks errors and both coverage flags. A successful
+fallback can still be cached regardless of warning text. Cat uses a
 context-local cache switch. Interop and feature history cache validated public
 provider payloads, independent of current row limits.

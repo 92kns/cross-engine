@@ -9,6 +9,8 @@ def combine(idl: EngineResult, flags: EngineResult, limit: int) -> EngineResult:
     if not idl.rows or idl.error:
         result.data["partial"] = True
     result.data["idl_incomplete"] = bool(result.data.get("partial"))
+    if not flags.complete:
+        result.data["partial"] = True
     result.data["flags"] = [
         {"name": r.text, "status": r.extra["status"]} for r in flags.rows
     ]

@@ -15,6 +15,7 @@ import chromium
 import webkit
 from cross_engine_common import (
     ENGINES,
+    PublicNote,
     RemoteFileNotFound,
     mark_partial,
     positive_limit,
@@ -131,8 +132,9 @@ class LocalBackend:
             return result
         result.notes.insert(
             0,
-            "local working tree"
-            + (f" (HEAD {self.revision[:12]})" if self.revision else ""),
+            f"local working tree (HEAD {self.revision[:12]})"
+            if self.revision
+            else PublicNote.LOCAL,
         )
         for row in result.rows:
             row.source = "local"
@@ -265,7 +267,7 @@ class LocalBackend:
         except re.error as exc:
             raise ValueError(f"invalid regex: {exc}") from exc
         if defs:
-            res.notes.append("local definitions are pattern matches")
+            res.notes.append(PublicNote.LOCAL_DEFS)
         # Accelerate the portable regex subset used for normalized feature names.
         portable = q.mode == "regex" and bool(
             re.fullmatch(r"[a-zA-Z0-9]+(?:\[-_\]\?[a-zA-Z0-9]+)*", q.text)

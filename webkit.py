@@ -29,7 +29,6 @@ from typing import Any
 from cross_engine_cache import cached_file
 from cross_engine_common import (
     RemoteFileNotFound,
-    mark_partial,
     positive_limit,
     record_backend,
     record_index_fetch,
@@ -171,10 +170,10 @@ def stream_search(
                     out.matches.extend(data)
                 elif event == "progress" and isinstance(data, dict):
                     out.match_count = data.get("matchCount", out.match_count)
+                    if data.get("skipped"):
+                        out.partial = True
                     if data.get("done"):
                         complete = True
-                        if data.get("skipped"):
-                            out.partial = True
                 elif event == "alert" and isinstance(data, dict):
                     msg = data.get("title", "")
                     if data.get("description"):
@@ -187,7 +186,7 @@ def stream_search(
                 elif event == "done":
                     complete = True
                     break
-    if not complete:
+    if not complete or (out.match_count and not out.matches):
         out.partial = True
     stale = _staleness(out.matches, repo or REPO)
     if stale:
@@ -756,6 +755,7 @@ class SearchOutcome:
     others: list[dict[str, Any]] = field(default_factory=list)  # commit/diff/path
     alerts: list[str] = field(default_factory=list)
     total: int | None = None
+    partial: bool = False
 
 
 def search_files(
@@ -785,8 +785,7 @@ def search_files(
     res = stream_search(
         scoped_query(query, ref, limit), display=limit * 3, context_lines=context_lines
     )
-    if res.partial:
-        mark_partial("Sourcegraph returned incomplete results")
+    out.partial = res.partial
     out.alerts += res.alerts
     out.total = res.match_count
     out.files = [parse_content(m) for m in res.matches if m.get("type") == "content"]

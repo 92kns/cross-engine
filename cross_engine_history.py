@@ -9,7 +9,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 from cross_engine_cache import DATA_TTL, SEARCH_TTL, Cache
-from cross_engine_common import REPOS
+from cross_engine_common import REPOS, PublicNote, github_incomplete
 from cross_engine_core import BACKEND_ERRORS, EngineResult, Row
 
 FEATURES = "https://unpkg.com/web-features/data.json"
@@ -50,7 +50,7 @@ def _fetch(url: str) -> dict:
 
 
 def _load(url: str, cache: Cache, result: EngineResult) -> dict:
-    key = ["history-v2", url]
+    key = ["history-v3", url]
     hit = cache.get(key)
     if hit:
         data, age = hit
@@ -87,7 +87,7 @@ def _load(url: str, cache: Cache, result: EngineResult) -> dict:
                 not isinstance(b, dict) or "id" not in b for b in data["bugs"]
             ):
                 raise ValueError("invalid Bugzilla result")
-            if not data.get("incomplete_results"):
+            if not github_incomplete(data):
                 cache.put(key, data, DATA_TTL if url == FEATURES else SEARCH_TTL)
             future.set_result(data)
         except Exception as exc:
@@ -96,9 +96,8 @@ def _load(url: str, cache: Cache, result: EngineResult) -> dict:
         finally:
             with _lock:
                 del _pending[url]
-    if data.get("incomplete_results"):
-        result.data["partial"] = True
-        result.notes.append("GitHub returned incomplete results")
+    if github_incomplete(data):
+        result.incomplete(PublicNote.GITHUB_PARTIAL)
     return data
 
 
@@ -233,7 +232,7 @@ def _milestone(result, raw, cache, enable):
 def timeline(engine: str, raw: str, limit: int, cache: Cache) -> EngineResult:
     result = EngineResult(
         engine,
-        notes=["Commit mentions and claims do not establish introduction or rollout."],
+        notes=[PublicNote.TIMELINE],
     )
     errors = []
     for label, job in (

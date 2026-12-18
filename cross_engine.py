@@ -53,7 +53,9 @@ from cross_engine_common import DEFAULT_ENGINES as ENGINES
 from cross_engine_common import (
     MODES,
     ONLINE_ONLY,
+    PublicNote,
     RemoteFileNotFound,
+    github_incomplete,
     mark_partial,
     positive_limit,
 )
@@ -228,7 +230,7 @@ def gecko_rows(q: Query, path: str, defs: bool) -> EngineResult:
     )
     res.rows = searchfox_rows(data, defs_of=q.text if defs else None)
     if data.get("*timedout*"):
-        res.incomplete("searchfox timed out, results may be partial")
+        res.incomplete(PublicNote.SEARCHFOX_PARTIAL)
     return res
 
 
@@ -237,7 +239,7 @@ def searchfox_find(engine: str, tree: str, name: str, path: str) -> EngineResult
     data = searchfox_search(f"path:{name}", tree=tree, path=path.strip("/"))
     res.rows = searchfox_rows(data, engine=engine, tree=tree, files_only=True)
     if data.get("*timedout*"):
-        res.incomplete("searchfox timed out, filename results may be partial")
+        res.incomplete(PublicNote.FIND_PARTIAL)
     return res
 
 
@@ -391,7 +393,9 @@ def webkit_rows(q: Query, path: str, fetch: int, defs: bool) -> EngineResult:
             )
         return res
     out = webkit.search_files(query_for_webkit(q, path), limit=fetch)
-    res.notes = out.alerts
+    res.notes.extend(out.alerts)
+    if out.partial:
+        res.incomplete(PublicNote.SOURCEGRAPH_PARTIAL)
     for f, _si, ln in webkit.iter_lines(out.files, fetch):
         if not ln.ranges:
             continue
@@ -574,8 +578,10 @@ def commit_search(
         "search/commits",
         {"q": q, "sort": "committer-date", "order": order, "per_page": str(n)},
     )
-    if data.get("incomplete_results"):
-        mark_partial("GitHub returned incomplete commit results")
+    if not isinstance(data["items"], list):
+        raise ValueError("Expected a list of commits")
+    if github_incomplete(data):
+        mark_partial(PublicNote.GITHUB_PARTIAL)
     rows = []
     for it in data["items"]:
         c = it["commit"]
@@ -628,7 +634,7 @@ def path_history(engine: str, path: str, since: str, n: int) -> list[Row]:
         except BACKEND_ERRORS:
             if not data:
                 raise
-            mark_partial("History interrupted after a partial page set")
+            mark_partial(PublicNote.HISTORY_PARTIAL)
             break
         data.extend(entries)
         if len(entries) < 100:
@@ -718,14 +724,14 @@ def _fetch_lines(engine: str, path: str) -> list[str]:
 def idl_engine(engine: str, name: str, backend: Backend | None = None) -> EngineResult:
     backend = backend or RemoteBackend(engine)
     res = EngineResult(engine)
-    hits = backend.idl_hits(name, 150)
+    hits = guarded(engine, lambda: backend.idl_hits(name, 150))
     if hits.error:
         raise RuntimeError(hits.error)
     res.notes.extend(hits.notes)
     if hits.data.get("spec_partial"):
         res.data["spec_partial"] = True
     if len(hits.rows) >= 150 or hits.data.get("partial"):
-        res.incomplete("Partial IDL search")
+        res.incomplete(PublicNote.IDL_SEARCH)
         res.data["spec_partial"] = True
     # Indexes and raw files may be on different revisions. Re-locate declarations
     # by name in each fetched file instead of trusting a stale search line number.
@@ -806,12 +812,12 @@ def idl_engine(engine: str, name: str, backend: Backend | None = None) -> Engine
                 or res.data.get("spec_partial", False),
             )
             if res.data["spec_partial"]:
-                res.notes.append("Partial specification coverage")
+                res.notes.append(PublicNote.SPEC_COVERAGE)
         else:
             res.data["members"] = members
             res.data["files"] = len(sources)
             if incomplete or not base:
-                res.incomplete("Partial IDL coverage")
+                res.incomplete(PublicNote.IDL_COVERAGE)
     res.rows.sort(key=lambda r: "partial interface" in r.text)
     if res.rows:
         res.summary = (
@@ -945,6 +951,8 @@ def wpt_webkit(test: str, limit: int) -> EngineResult:
     res = EngineResult("webkit")
     out = webkit.search_files(f"file:TestExpectations {test}", limit=limit)
     res.notes.extend(out.alerts)
+    if out.partial:
+        res.incomplete(PublicNote.SOURCEGRAPH_PARTIAL)
     for f, _si, ln in webkit.iter_lines(out.files, limit):
         if ln.ranges:
             res.rows.append(
@@ -1026,7 +1034,7 @@ def local_wpt(backend: Backend, raw: str, limit: int) -> EngineResult:
                         engine, target, number, line.strip(), "", "local", "expectation"
                     )
                 )
-    res.incomplete("Checked top-level expectations and the generic baseline only")
+    res.incomplete(PublicNote.WPT_LOCAL)
     res.summary = f"{len(res.rows)} local expectation or baseline matches"
     res.rows = res.rows[:limit]
     return res
@@ -1147,10 +1155,14 @@ class RemoteBackend:
                     if len(filters) == 1 or path == filters[0]:
                         raise
                     res.data["spec_partial"] = True
-                    res.notes.append("Specification lookup unavailable")
+                    res.notes.append(PublicNote.SPEC_UNAVAILABLE)
                     continue
                 if data.get("*timedout*"):
-                    res.incomplete("Searchfox timed out")
+                    if path != filters[0]:
+                        res.data["spec_partial"] = True
+                        res.notes.append(PublicNote.SPEC_COVERAGE)
+                    else:
+                        res.incomplete("Searchfox timed out")
                 res.rows.extend(searchfox_rows(data, engine=self.engine, tree=tree))
         else:
             for page in chromium.search_all(
@@ -1212,7 +1224,7 @@ def _dispatch(backend: Backend, request: Request) -> EngineResult:
 def cached_compare(backend: Backend, request: Request) -> EngineResult:
     cache = Cache(True)
     key = [
-        "compare-v2",
+        "compare-v3",
         backend.engine,
         backend.path,
         backend.user_path,
@@ -1233,19 +1245,7 @@ def cached_compare(backend: Backend, request: Request) -> EngineResult:
         except (TypeError, KeyError, AttributeError):
             pass
     result = guarded(backend.engine, lambda: _execute(backend, request))
-    # Older third-party adapters can still supply only a free-form warning.
-    partial = any(
-        re.search(
-            "partial|unavailable|timed out|incomplete|failed|limit hit", note, re.I
-        )
-        for note in result.notes
-    )
-    if (
-        result.error is None
-        and not result.data.get("partial")
-        and not result.data.get("spec_partial")
-        and not partial
-    ):
+    if result.complete:
         cache.put(
             key, asdict(result), DATA_TTL if request.mode == "flag" else SEARCH_TTL
         )

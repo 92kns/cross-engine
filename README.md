@@ -368,7 +368,11 @@ Match excerpts are limited to 600 characters and tool results to 3 MiB.
 Use `mcp --local-only` to disable remote access. Tool calls have a 120-second
 deadline (change with `--timeout SECONDS`) and accept MCP cancellation.
 The server keeps at most two calls running and eight outstanding.
-It writes protocol messages to stdout and diagnostics to stderr.
+Keep stdin open until you receive all replies. When stdin closes, the server
+allows one second for short calls to finish, then cancels outstanding work.
+On POSIX, cancellation stops the worker process group, including Git and
+ripgrep. The server reserves stdout for protocol messages. Tool responses
+include only predefined diagnostics. Use the CLI for detailed provider errors.
 
 Search and comparison accept `paths` keyed by engine and `include_vendored`.
 News and bugs accept `since`. Local news requires an engine path. Interop accepts

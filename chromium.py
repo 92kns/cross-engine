@@ -26,6 +26,7 @@ from typing import Any, TextIO
 import webkit
 from cross_engine_cache import cached_file
 from cross_engine_common import (
+    PublicNote,
     RemoteFileNotFound,
     github_token,
     mark_partial,
@@ -542,6 +543,7 @@ def search_all(
 ) -> Generator[SearchResult]:
     key = api_key or os.environ.get("CR_SEARCH_API_KEY", DEFAULT_API_KEY)
     page_token = ""
+    seen_tokens = set()
     match_count = 0
     if _use_mirror():
         yield _mirror_search_noted(query, limit, context_lines)
@@ -570,9 +572,15 @@ def search_all(
                     if ln.ranges:
                         match_count += 1
 
-        if not result.next_page_token or not result.files:
+        if not result.next_page_token:
+            if not match_count and int(result.estimated_result_count or 0) > 0:
+                mark_partial("Grimoire returned no matches for a nonempty result set")
+            break
+        if not result.files or result.next_page_token in seen_tokens:
+            mark_partial("Grimoire pagination stopped before the last page")
             break
         page_token = result.next_page_token
+        seen_tokens.add(page_token)
 
 
 # ---------------------------------------------------------------------------
@@ -705,14 +713,12 @@ def _sg_stream(query: str, display: int, context_lines: int) -> webkit.StreamRes
     res = webkit.stream_search(
         query, display=display, context_lines=context_lines, repo=MIRROR_SG_REPO
     )
-    if not res.matches and (
-        res.partial or any("timed out" in a.lower() for a in res.alerts)
-    ):
+    if not res.matches and res.partial:
         res = webkit.stream_search(
             query, display=display, context_lines=context_lines, repo=MIRROR_SG_REPO
         )
     if res.partial:
-        mark_partial("Sourcegraph returned incomplete results")
+        mark_partial(PublicNote.SOURCEGRAPH_PARTIAL)
     return res
 
 
