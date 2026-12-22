@@ -50,6 +50,9 @@ class PublicNote(StrEnum):
     OWNERS_PARTIAL = "Partial ownership evidence"
     NO_OWNER = "No applicable owner or reviewer rule found"
     SOURCEGRAPH_PARTIAL = "Sourcegraph returned incomplete results"
+    APPROXIMATE = (
+        "symbol:, usage:, class: and function: are regex approximations on Sourcegraph"
+    )
     SAMPLED = "Search sampled or incomplete. Empty categories are inconclusive."
     WPT_LOCAL = "Checked top-level expectations and the generic baseline only"
     TIMELINE = "Commit mentions and claims do not establish introduction or rollout."
@@ -69,7 +72,7 @@ def record_fallback(message: str) -> None:
 
 
 def take_fallback_notes() -> list[str]:
-    """Drain mirror diagnostics in the thread that executed the request."""
+    """Drain backend notes in the thread that executed the request."""
     return _fallback.__dict__.pop("items", [])
 
 

@@ -5,8 +5,8 @@
 # ///
 """cross-engine: search Gecko, Blink and WebKit source from one CLI.
 
-Gecko goes to searchfox (firefox-main) directly; Blink and Chromium use the
-source.chromium.org API (chromium.py); WebKit uses searchfox with a Sourcegraph
+Gecko goes to searchfox (firefox-main) directly; Blink and Chromium use
+Sourcegraph and GitHub mirrors (chromium.py); WebKit uses searchfox with a Sourcegraph
 fallback (webkit.py). `compare` runs the same query on several engines in
 parallel.
 """
@@ -332,7 +332,7 @@ def chromium_rows(
                             line=ln.line_number,
                             text=ln.line_text.strip(),
                             url=chromium.line_url(f.path, ln.line_number),
-                            source="grimoire",
+                            source=chromium.SOURCE,
                             kind="symbol" if defs else None,
                             vendored=is_vendored(f.path),
                         )
@@ -341,8 +341,7 @@ def chromium_rows(
 
 
 def _suggest(path: str, name: str) -> list[str]:
-    payload = chromium.build_suggest_payload(_scope(path) + name, max_suggestions=50)
-    return chromium.fetch_suggest(chromium.DEFAULT_API_KEY, payload, TIMEOUT)
+    return chromium.find_files(_scope(path) + name, 50)
 
 
 def chromium_find(engine: str, name: str, path: str) -> EngineResult:
@@ -360,7 +359,7 @@ def chromium_find(engine: str, name: str, path: str) -> EngineResult:
                 line=0,
                 text="",
                 url=chromium.file_url(p),
-                source="grimoire",
+                source=chromium.SOURCE,
                 kind="dir" if p.endswith("/") else "file",
                 vendored=is_vendored(p),
             )
@@ -458,10 +457,7 @@ def _flag_rows(
     if not norm:
         return EngineResult(engine, error="empty flag name")
     backend = backend or RemoteBackend(engine)
-    try:
-        lines = backend.read(path)
-    except chromium.GrimoireAuthError:
-        lines = backend.read(path)
+    lines = backend.read(path)
     parse = {"gecko": gecko_flags, "webkit": webkit_flags}.get(engine, blink_flags)
     entries = parse(lines, norm)
     res = EngineResult(engine)
@@ -485,7 +481,7 @@ def _flag_rows(
                 line=e["line"],
                 text=e["name"],
                 url=url,
-                source="github" if engine in ("gecko", "webkit") else "grimoire",
+                source="github" if engine in ("gecko", "webkit") else chromium.SOURCE,
                 kind="flag" if is_switch(e) else "setting",
                 extra={
                     "flag": e["name"],
@@ -510,7 +506,7 @@ def _flag_rows(
 
 
 # ---------------------------------------------------------------------------
-# Commit history (compare --news, --history) via GitHub and Grimoire
+# Commit history (compare --news, --history) via GitHub
 # ---------------------------------------------------------------------------
 
 
@@ -562,7 +558,7 @@ def commit_row(
         line=0,
         text=subject,
         url=url,
-        source="github" if "github.com" in url else "grimoire",
+        source="github" if "github.com" in url else chromium.SOURCE,
         kind=kind,
         extra={"sha": sha, "date": day, "author": author, "subject": subject},
     )
@@ -798,7 +794,9 @@ def idl_engine(engine: str, name: str, backend: Backend | None = None) -> Engine
                         line,
                         header.split("{", 1)[0].strip(),
                         url,
-                        "searchfox" if engine in ("gecko", "webkit") else "grimoire",
+                        "searchfox"
+                        if engine in ("gecko", "webkit")
+                        else chromium.SOURCE,
                         "idl",
                         extra={"members": found},
                     )
@@ -908,18 +906,15 @@ def wpt_chromium(engine: str, test: str, limit: int) -> EngineResult:
                                 line=ln.line_number,
                                 text=ln.line_text.strip(),
                                 url=chromium.line_url(f.path, ln.line_number),
-                                source="grimoire",
+                                source=chromium.SOURCE,
                                 kind="expectation",
                             )
                         )
     base = _wpt_base(test)
     name = base.rsplit("/", 1)[-1] + "-expected.txt"
-    payload = chromium.build_suggest_payload(
-        "file:^third_party/blink/web_tests/ " + name, max_suggestions=50
-    )
     baselines = [
         p
-        for p in chromium.fetch_suggest(chromium.DEFAULT_API_KEY, payload, TIMEOUT)
+        for p in chromium.find_files("file:^third_party/blink/web_tests/ " + name, 50)
         if p.endswith(base + "-expected.txt")
     ]
     generic = WPT_ROOTS["blink"] + base + "-expected.txt"
@@ -935,7 +930,7 @@ def wpt_chromium(engine: str, test: str, limit: int) -> EngineResult:
                 line=0,
                 text="",
                 url=chromium.file_url(p),
-                source="grimoire",
+                source=chromium.SOURCE,
                 kind="baseline",
             )
         )
@@ -1179,7 +1174,7 @@ class RemoteBackend:
                                 ln.line_number,
                                 ln.line_text,
                                 "",
-                                "grimoire",
+                                chromium.SOURCE,
                             )
                             for ln in sn.lines
                             if ln.ranges
@@ -1224,7 +1219,7 @@ def _dispatch(backend: Backend, request: Request) -> EngineResult:
 def cached_compare(backend: Backend, request: Request) -> EngineResult:
     cache = Cache(True)
     key = [
-        "compare-v3",
+        "compare-v4",
         backend.engine,
         backend.path,
         backend.user_path,
@@ -1233,7 +1228,6 @@ def cached_compare(backend: Backend, request: Request) -> EngineResult:
         GECKO_TREE,
         webkit.SEARCHFOX_TREE,
         webkit.BACKEND,
-        chromium.FALLBACK,
     ]
     if hit := cache.get(key):
         data, age = hit
@@ -1628,9 +1622,8 @@ def cmd_chromium(engine: str, argv: list[str]) -> int:
     if (
         engine == "blink"
         and argv
-        and argv[0] not in ("cat", "ls", "log", "repos", "syntax")
+        and argv[0] not in ("cat", "ls", "log", "syntax")
         and "--path" not in argv
-        and "--repo" not in argv
     ):
         argv = [*argv, "--path", DEFAULT_PATHS["blink"]]
     return call_backend(chromium.main, argv)
@@ -1644,7 +1637,7 @@ Usage: cross-engine <engine|command> [args]
 
 Engines:
   gecko <args>             Firefox: search, find, cat, ls, define, ... (`gecko -h`)
-  chromium <args>          Chromium: search, find, cat, ls, log, repos (`chromium -h`)
+  chromium <args>          Chromium: search, find, cat, ls, log (`chromium -h`)
   blink <args>             Like chromium, with search/find scoped to third_party/blink
   webkit <args>            WebKit: search, sym, find, cat, ls, define, ... (`webkit -h`)
 

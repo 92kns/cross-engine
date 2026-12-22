@@ -43,7 +43,7 @@ def query_for_webkit(q: Query, path: str) -> str:
 
 
 def query_for_chromium(q: Query) -> str:
-    # Grimoire treats bare text as a regex, so escape literal terms.
+    # Bare text is a regex here, so escape literal terms.
     if q.mode == "regex":
         body = q.text
     elif q.mode == "phrase":
@@ -236,7 +236,6 @@ def webkit_flags(lines: list[str], term: str) -> list[dict]:
 
 
 # `\S*\]` allows `] interface X` and `[Exposed=Window] interface X` on one line.
-# (Grimoire mishandles `(^|...)`, so keep the anchor outside the group.)
 IDL_DEF = (
     r"^\s*(\S*\]\s*)?(/\*sealed\*/\s*)?(partial\s+)?"
     r"(callback\s+)?interface\s+(mixin\s+)?{name}\b"

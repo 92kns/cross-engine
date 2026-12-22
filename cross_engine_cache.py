@@ -173,13 +173,10 @@ def public_only() -> bool:
         os.getenv(k)
         for k in (
             "SRC_ACCESS_TOKEN",
-            "CR_SEARCH_API_KEY",
             "SRC_ENDPOINT",
             "CROSS_ENGINE_SEARCHFOX",
             "SEARCHFOX_URL",
             "WEBKIT_SEARCH_REPO",
-            "CR_SEARCH_REPO",
-            "CR_SEARCH_PROJECT",
         )
     )
 
@@ -189,7 +186,7 @@ def cached_file(engine, path, ref, fetch):
     import re
 
     cache = Cache(cat_cache.get() and public_only())
-    key = ["cat", engine, path, ref, os.getenv("CR_SEARCH_FALLBACK", "auto")]
+    key = ["cat-v2", engine, path, ref]
     if hit := cache.get(key):
         payload, age = hit
         if isinstance(payload.get("lines"), list):

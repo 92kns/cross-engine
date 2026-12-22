@@ -3,6 +3,7 @@
 import email.message
 import io
 import json
+import os
 import re
 import sys
 import unittest
@@ -17,18 +18,6 @@ import cross_engine
 import webkit
 
 
-def _batch(status: str, payload: dict) -> bytes:
-    """A Grimoire /batch envelope: outer 200, inner `status`."""
-    return (
-        "--batch_x\r\nContent-Type: application/http\r\n\r\n"
-        f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\r\n"
-        f"{json.dumps(payload)}\r\n--batch_x--\r\n"
-    ).encode()
-
-
-UNAUTH = _batch("401 Unauthorized", {"error": {"code": 401, "message": "no auth"}})
-
-
 class FakeResponse(io.BytesIO):
     status = 200
     reason = "OK"
@@ -38,53 +27,6 @@ class FakeResponse(io.BytesIO):
 
     def __exit__(self, *exc):
         return False
-
-
-def fake_urlopen(*bodies: bytes):
-    it = iter(bodies)
-    return mock.patch.object(
-        chromium.urllib.request,
-        "urlopen",
-        side_effect=lambda *a, **k: FakeResponse(next(it)),
-    )
-
-
-class SendBatchTest(unittest.TestCase):
-    def setUp(self):
-        for patcher in (
-            mock.patch.object(chromium.time, "sleep"),
-            mock.patch.object(chromium, "FALLBACK", "off"),
-        ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.boundaries: list[str] = []
-
-    def build(self, boundary: str) -> tuple[str, str]:
-        self.boundaries.append(boundary)
-        return "https://example.invalid/batch", "body"
-
-    def test_inner_401_is_retried_with_a_fresh_request(self):
-        ok = _batch("200 OK", {"suggestions": []})
-        with fake_urlopen(UNAUTH, ok):
-            self.assertEqual(chromium._send_batch(self.build, 1), {"suggestions": []})
-        self.assertEqual(len(self.boundaries), 2)
-        self.assertNotEqual(self.boundaries[0], self.boundaries[1])
-
-    def test_persistent_401_raises_instead_of_returning_empty(self):
-        with fake_urlopen(*[UNAUTH] * 4), self.assertRaisesRegex(RuntimeError, "auth"):
-            chromium._send_batch(self.build, 1)
-
-    def test_other_errors_raise_without_retry(self):
-        bad = _batch("400 Bad Request", {"error": {"code": 400, "message": "bad q"}})
-        with fake_urlopen(bad), self.assertRaisesRegex(RuntimeError, "bad q"):
-            chromium._send_batch(self.build, 1)
-        self.assertEqual(len(self.boundaries), 1)
-
-    def test_suggest_and_search_surface_the_error(self):
-        with fake_urlopen(*[UNAUTH] * 4), self.assertRaises(RuntimeError):
-            chromium.fetch_suggest("key", {}, 1)
-        with fake_urlopen(*[UNAUTH] * 4), self.assertRaises(RuntimeError):
-            chromium.fetch_search("key", {}, 1)
 
 
 SEARCHFOX_DATA = {
@@ -173,20 +115,18 @@ def http_error(url: str, code: int) -> urllib.error.HTTPError:
     return urllib.error.HTTPError(url, code, "err", email.message.Message(), None)
 
 
-class MirrorFallbackTest(unittest.TestCase):
-    """source.chromium.org 401s -> GitHub mirror, Gitiles and Sourcegraph."""
+class ChromiumMirrorTest(unittest.TestCase):
+    """chromium/src through GitHub and Sourcegraph, never a Google host."""
 
     def setUp(self):
         for patcher in (
+            mock.patch.dict(os.environ),
             mock.patch.object(chromium.time, "sleep"),
-            mock.patch.object(chromium, "FALLBACK", "auto"),
-            mock.patch.object(chromium, "_down_reason", ""),
-            mock.patch.object(chromium, "PROJECT", "chromium"),
-            mock.patch.object(chromium, "REPO", "chromium/src"),
-            mock.patch.object(chromium, "PATH_PREFIX", ""),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
+        for name in ("GITHUB_TOKEN", "GH_TOKEN"):
+            os.environ.pop(name, None)
         chromium.take_fallback_notes()
         self.requests: list = []
 
@@ -206,39 +146,28 @@ class MirrorFallbackTest(unittest.TestCase):
 
         return mock.patch.object(chromium.urllib.request, "urlopen", opener)
 
-    def grpc_401(self, url):
-        return http_error(url, 401)
-
-    def test_cat_falls_back_to_raw_github_without_auth(self):
-        with self.route(
-            {"$rpc": self.grpc_401, "raw.githubusercontent.com": b"a\nb\n"}
-        ):
+    def test_cat_reads_raw_github_without_auth(self):
+        os.environ["GITHUB_TOKEN"] = "dummy"
+        with self.route({"raw.githubusercontent.com": b"a\nb\n"}):
             lines = chromium.fetch_file_contents("base/a.h", "refs/tags/1.2")
         self.assertEqual(lines, ["a", "b"])
         raw = self.requests[-1]
         self.assertIn("/chromium/chromium/refs/tags/1.2/base/a.h", raw.full_url)
         self.assertNotIn("Authorization", raw.headers)
-        self.assertIn("raw.githubusercontent.com", chromium.take_fallback_notes()[0])
+        self.assertEqual(chromium.take_fallback_notes(), [])
 
-    def test_down_grimoire_is_skipped_after_the_first_401(self):
-        with self.route({"$rpc": self.grpc_401, "raw.githubusercontent.com": b"x\n"}):
-            chromium.fetch_file_contents("a")
-            chromium.fetch_file_contents("b")
-        self.assertEqual(sum("$rpc" in r.full_url for r in self.requests), 1)
+    def test_ls_reads_github_contents(self):
+        def entry(name, kind, url="https://raw/x"):
+            return {"name": name, "type": kind, "download_url": url}
 
-    def test_ls_reads_gitiles_json(self):
-        body = ")]}'\n" + json.dumps(
-            {
-                "entries": [
-                    {"mode": 33188, "type": "blob", "name": "a.cc"},
-                    {"mode": 16384, "type": "tree", "name": "sub"},
-                    {"mode": 57344, "type": "commit", "name": "dep"},
-                    {"mode": 40960, "type": "blob", "name": "link"},
-                ]
-            }
-        )
-        with self.route({"$rpc": self.grpc_401, "googlesource.com": body.encode()}):
-            entries = chromium.fetch_directory("/third_party/x/")
+        body = [
+            entry("a.cc", "file"),
+            entry("sub", "dir", None),
+            entry("dep", "file", None),
+            entry("link", "symlink"),
+        ]
+        with self.route({"api.github.com": json.dumps(body).encode()}):
+            entries = chromium.fetch_directory("/third_party/x/", "refs/tags/1.2")
         self.assertEqual(
             entries,
             [
@@ -250,9 +179,31 @@ class MirrorFallbackTest(unittest.TestCase):
         )
         self.assertTrue(
             self.requests[-1].full_url.endswith(
-                "/+/refs/heads/main/third_party/x/?format=JSON"
+                "/chromium/chromium/contents/third_party/x?ref=1.2"
             )
         )
+
+    def test_ls_errors_and_cut_off_listings(self):
+        with (
+            self.route({"api.github.com": b'{"type": "file"}'}),
+            self.assertRaisesRegex(RuntimeError, "use cat"),
+        ):
+            chromium.fetch_directory("base/a.h")
+        with (
+            self.route({"api.github.com": b'{"type": "submodule"}'}),
+            self.assertRaisesRegex(RuntimeError, "is a submodule"),
+        ):
+            chromium.fetch_directory("third_party/crossbench")
+        for code, message in ((404, "not found"), (403, "rate limit")):
+            with (
+                self.route({"api.github.com": lambda url, c=code: http_error(url, c)}),
+                self.assertRaisesRegex(RuntimeError, message),
+            ):
+                chromium.fetch_directory("base")
+        full = [{"name": "a", "type": "file", "download_url": "u"}] * 1000
+        with self.route({"api.github.com": json.dumps(full).encode()}):
+            chromium.fetch_directory("base")
+        self.assertIn("at most 1000", chromium.take_fallback_notes()[0])
 
     def test_log_maps_github_commits_and_shrinks_pages_on_500(self):
         commit = {
@@ -270,7 +221,7 @@ class MirrorFallbackTest(unittest.TestCase):
                 return http_error(url, 500)
             return json.dumps([commit]).encode()
 
-        with self.route({"/batch": UNAUTH, "api.github.com": github}):
+        with self.route({"api.github.com": github}):
             entries = chromium.fetch_history("base/x/", "refs/heads/main", 100)
         self.assertEqual(entries[0]["commitId"], "abc123")
         self.assertEqual(entries[0]["author"]["name"], "Dev")
@@ -307,10 +258,11 @@ class MirrorFallbackTest(unittest.TestCase):
             match_count=1,
         )
 
-    def test_search_falls_back_to_sourcegraph_in_scope(self):
-        chromium.PATH_PREFIX = "third_party/blink/"
+    def test_search_uses_sourcegraph_in_scope(self):
+        token = chromium._path_prefix.set("third_party/blink/")
+        self.addCleanup(chromium._path_prefix.reset, token)
         with (
-            self.route({"batch": UNAUTH}),
+            self.route({}),
             mock.patch.object(
                 webkit, "stream_search", return_value=self.sg_result()
             ) as sg,
@@ -324,12 +276,13 @@ class MirrorFallbackTest(unittest.TestCase):
         ln = pages[0].files[0].snippets[0].lines[0]
         self.assertEqual((ln.line_number, ln.line_text), (10, "class Foo {"))
         self.assertEqual((ln.ranges[0].start, ln.ranges[0].end), (6, 9))
+        self.assertIn("approximations", chromium.take_fallback_notes()[0])
 
     def test_find_ranks_name_matches_first(self):
         paths = ["x/long/foo_bar_test.cc", "x/foo_bar.h", "x/not_foo_bar.cc"]
         res = webkit.StreamResult(matches=[{"type": "path", "path": p} for p in paths])
         with mock.patch.object(webkit, "stream_search", return_value=res) as sg:
-            found = chromium.mirror_find("file:^x/ foo_bar", 2)
+            found = chromium.find_files("file:^x/ foo_bar", 2)
         self.assertEqual(found, ["x/foo_bar.h", "x/long/foo_bar_test.cc"])
         self.assertIn("type:path", sg.call_args.args[0])
 
@@ -348,26 +301,13 @@ class MirrorFallbackTest(unittest.TestCase):
         for miss in ("class Foo;", "  Foo(x);", "  int Foo(int x);"):
             self.assertFalse(rx.search(miss), miss)
 
-    def test_other_repos_do_not_fall_back(self):
-        chromium.REPO = "v8/v8"
-        with (
-            self.route({"$rpc": self.grpc_401}),
-            self.assertRaises(chromium.GrimoireAuthError),
-        ):
-            chromium.fetch_file_contents("src/a.h")
-
-    def test_compare_notes_the_fallback_and_relabels_rows(self):
+    def test_compare_collects_backend_notes(self):
         def job():
-            chromium._note("used the mirror")
-            res = cross_engine.EngineResult("blink")
-            res.rows.append(
-                cross_engine.Row("blink", "a.h", 1, "x", "u", source="grimoire")
-            )
-            return res
+            chromium.record_fallback("index is old")
+            return cross_engine.EngineResult("blink")
 
         res = cross_engine.run_engine(job, "blink", 5, True)
-        self.assertEqual(res.rows[0].source, "github-mirror")
-        self.assertTrue(any("used the mirror" in n for n in res.notes))
+        self.assertIn("index is old", res.notes)
 
 
 if __name__ == "__main__":

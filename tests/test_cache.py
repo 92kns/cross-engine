@@ -238,7 +238,6 @@ class ProviderCoverage(unittest.TestCase):
                 with (
                     self.subTest(stream=stream, engine=engine),
                     patch.object(webkit, "BACKEND", "sourcegraph"),
-                    patch("chromium.FALLBACK", "always"),
                     patch.object(
                         webkit,
                         "_open",
@@ -249,22 +248,6 @@ class ProviderCoverage(unittest.TestCase):
                     self.assertIsNone(result.error)
                     self.assertTrue(result.data["partial"])
                     self.assertEqual(result.rows, [])
-        self.put.assert_not_called()
-
-    def test_grimoire_empty_continuation_in_idl(self):
-        import chromium
-
-        with (
-            patch.object(chromium, "FALLBACK", "off"),
-            patch.object(
-                chromium,
-                "fetch_search",
-                return_value=chromium.SearchResult(next_page_token="more"),
-            ),
-        ):
-            result = self.compare("blink", "idl")
-        self.assertTrue(result.data["partial"])
-        self.assertTrue(result.data["spec_partial"])
         self.put.assert_not_called()
 
     def test_partial_nested_candidate_search(self):

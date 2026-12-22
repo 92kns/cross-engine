@@ -417,7 +417,6 @@ def single_local(engine: str, argv: list[str]) -> int:
     sub = opts.args[0]
     if sub in (
         "log",
-        "repos",
         "define",
         "sym",
         "sf",

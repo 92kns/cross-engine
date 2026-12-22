@@ -126,16 +126,8 @@ class BackendResults(unittest.TestCase):
     def test_flag_sources_and_line_numbers(self):
         lines = ["", "", '  name: "Example",', '  status: "stable",']
 
-        def mirror(path):
-            chromium._note("used mirror")
-            return lines
-
-        with patch.object(chromium, "fetch_file_contents", side_effect=mirror):
+        with patch.object(chromium, "fetch_file_contents", return_value=lines):
             result = cli.flag_engine("blink", "example", 1)
         self.assertEqual(result.rows[0].source, "github-mirror")
         self.assertEqual(result.rows[0].line, 3)
-        self.assertTrue(any("used mirror" in note for note in result.notes))
-        with patch.object(chromium, "fetch_file_contents", return_value=lines):
-            result = cli.flag_engine("chromium", "example", 1)
-        self.assertEqual(result.rows[0].source, "grimoire")
         self.assertEqual(result.notes, [])

@@ -28,8 +28,8 @@ Stdlib-only Python 3.13+, no dependencies.
 | Engine | Backend |
 | --- | --- |
 | `gecko` (`firefox`) | [searchfox](https://searchfox.org/firefox-main/) for search and find, GitHub (`mozilla-firefox/firefox`) for `cat` and `ls` |
-| `blink` | source.chromium.org, search and find scoped to `third_party/blink` |
-| `chromium` (`chrome`) | source.chromium.org, all of chromium/src (also `--repo` for depot_tools and others) |
+| `blink` | Same as `chromium`, with search and find scoped to `third_party/blink` |
+| `chromium` (`chrome`) | Public mirrors of chromium/src: Sourcegraph for search and find, GitHub (`chromium/chromium`) for `cat`, `ls` and `log` |
 | `webkit` (`safari`) | searchfox (wubkat) on main, Sourcegraph for older refs and rich queries, GitHub for `cat` |
 
 ## Install
@@ -57,7 +57,7 @@ Optional: [searchfox-cli](https://github.com/padenot/searchfox-cli) enables `def
 ```
 cross-engine compare [mode] <query>  # one topic, all three engines
 cross-engine gecko <args>            # search, find, cat, ls, define, ...
-cross-engine chromium <args>         # search, find, cat, ls, log, repos
+cross-engine chromium <args>         # search, find, cat, ls, log
 cross-engine blink <args>            # like chromium, scoped to third_party/blink
 cross-engine webkit <args>           # search, sym, find, cat, ls, define, ...
 cross-engine doctor --verbose        # backend health, timing and fallback use
@@ -190,13 +190,13 @@ cross-engine webkit sym RenderBox --kind class
 
 `gecko` search takes searchfox's free text: any words, plus `case:yes`, or a `/regex/`. `gecko ls` uses the GitHub API, which allows 60 listings an hour without a token.
 
-`blink` adds `--path third_party/blink` to search and find unless you pass `--path` or `--repo`.
+`blink` adds `--path third_party/blink` to search and find unless you pass `--path`.
 
 ## Freshness
 
-All three indexes track main, so line numbers can differ by a few hours of commits. searchfox and source.chromium.org are usually hours fresh. webkit falls back to Sourcegraph, which can be days behind, and prints a note when it does.
+All three indexes track main, so line numbers can differ by a few hours of commits. searchfox is usually hours fresh. Sourcegraph, used for chromium/blink and as the webkit fallback, can be days behind. A note says when its index is more than a day old.
 
-When source.chromium.org answers 401 (it has since late November 2026), chromium/blink switch to mirrors and print a note: search and find use Sourcegraph's `github.com/chromium/chromium` (slower, 10-30 s a query; `symbol:`, `usage:`, `class:` and `function:` become regex approximations), cat uses raw.githubusercontent.com, ls uses Gitiles, and log uses the GitHub commits API (60 requests an hour, or set `GITHUB_TOKEN`). Only the default chromium/src repo has a fallback. Older revisions: `chromium cat|ls|log --ref <ref>` and `webkit search|cat|ls --ref <ref>`.
+chromium/blink searches take 10-30 s (sometimes over a minute), and `symbol:`, `usage:`, `class:` and `function:` are regex approximations. `chromium ls` and `log` use the GitHub API (60 requests an hour, or set `GITHUB_TOKEN`), and `ls` shows at most 1,000 entries. Only chromium/src is covered. Result links open source.chromium.org, which asks for a Google sign-in; the tool itself never contacts it. Older revisions: `chromium cat|ls|log --ref <ref>` and `webkit search|cat|ls --ref <ref>`.
 
 ## Backend diagnostics
 
@@ -215,12 +215,8 @@ extra checks use public API quotas.
 | `CROSS_ENGINE_GECKO_TREE` | `firefox-main` |
 | `CROSS_ENGINE_SEARCHFOX` | `https://searchfox.org` |
 | `CROSS_ENGINE_TIMEOUT` | `60` (seconds, gecko) |
-| `CR_SEARCH_PROJECT` / `CR_SEARCH_REPO` | `chromium` / `chromium/src` |
-| `CR_SEARCH_API_KEY` | built-in key (source.chromium.org; override if it starts returning 401) |
-| `CR_SEARCH_DEBUG` | unset (`1` prints raw source.chromium.org responses to stderr) |
-| `CR_SEARCH_FALLBACK` | `auto` (mirrors after a 401; `always` skips source.chromium.org, `off` never falls back) |
-| `GITHUB_TOKEN` | none (only sent to api.github.com for Chromium mirror history, also accepts GH_TOKEN) |
-| `SRC_ACCESS_TOKEN` | none (Sourcegraph token for webkit; raises rate limits) |
+| `GITHUB_TOKEN` | none (only sent to api.github.com for Chromium `ls` and `log`, also accepts GH_TOKEN) |
+| `SRC_ACCESS_TOKEN` | none (Sourcegraph token for chromium, blink and webkit; raises rate limits) |
 
 Run `cross-engine chromium -h` or `cross-engine webkit -h` for the rest.
 

@@ -12,17 +12,17 @@ Read this before changing a backend or a `compare` mode.
   returns a "Files" label with no `lines`.
 - `SEARCHFOX_CLI_CMDS` (define, calls-*, can-gc, function-at, spec-refs, ...) and `gecko sf`
   (raw passthrough, adds `-R` unless given) go to `searchfox-cli` (optional), argv list, no shell.
-- chromium/blink: search, find (`/v1/contents/suggest`) and history go through the `/batch`
-  envelope (`chromium._send_batch`); cat and ls use gRPC-web (`fetch_grpc_web`). Search and
-  find only cover main; cat/ls/log take `--ref`.
-- chromium fallback (`_with_fallback`, `CR_SEARCH_FALLBACK`): a 401 raises
-  `GrimoireAuthError`; for chromium/src only, the client then marks Grimoire down for the
-  process and uses `mirror_search`/`mirror_find` (Sourcegraph `github.com/chromium/chromium`,
-  `translate_query` turns `symbol:` etc. into regexes; timeouts retry once), `mirror_file`
-  (raw GitHub), `mirror_directory` (Gitiles `?format=JSON`) and `mirror_history` (GitHub
-  commits API, smaller pages on 500). Notes are per-thread (`take_fallback_notes`):
-  `run_engine` adds them to the result and relabels rows `github-mirror`; the CLI prints
-  them to stderr.
+- chromium/blink (chromium/src only): `search_all` and `find_files` query Sourcegraph's
+  `github.com/chromium/chromium` (`translate_query` turns `symbol:` etc. into regexes;
+  timeouts retry once) and only cover main. `fetch_file_contents` reads raw GitHub (no
+  auth), `fetch_directory` the GitHub contents API (1,000 entries at most) and
+  `fetch_history` the GitHub commits API (smaller pages on 500). cat/ls/log take `--ref`.
+  Rows have source `github-mirror`.
+- source.chromium.org's own backend (Grimoire) was removed on purpose: it is undocumented,
+  needs the site's embedded key and Origin, and the site now requires sign-in. Don't add
+  it back.
+- Notes are per-thread (`take_fallback_notes`): `run_engine` adds them to the result and
+  the CLI prints them to stderr.
 
 ## compare
 
@@ -36,10 +36,9 @@ Read this before changing a backend or a `compare` mode.
 - `--flag` (`flag_engine`): fetches the three flag files whole (`FLAG_FILES`) and parses them
   with small line-based parsers (`gecko_flags` tracks `#if` blocks, `blink_flags` reads
   `name:`/`status:` from JSON5, `webkit_flags` reads top-level keys and `defaultValue`). Status
-  meanings are in `GECKO_VALUES`, `BLINK_STATUS`, `WEBKIT_STATUS`. The Blink fetch retries
-  once on a 401.
+  meanings are in `GECKO_VALUES`, `BLINK_STATUS`, `WEBKIT_STATUS`.
 - `--news`/`--history`: GitHub commit search (`commit_search`, `GITHUB_REPOS`); with a path,
-  `path_history` (GitHub commits API, or Grimoire history for chromium/blink).
+  `path_history` (GitHub commits API).
 - `--idl`: `IDL_DEF` regex per backend, then `idl_block` + `idl_members` on the fetched file.
   WPT's `interfaces/*.idl` copies are the spec column (`_is_spec_copy`).
 - `--spec`: `spec_regex` builds host + `\S*#` + fragment; `_rx` escapes only regex
@@ -52,8 +51,7 @@ Read this before changing a backend or a `compare` mode.
 
 A frozen Request and scoped Backend instances feed the ordered comparison pool.
 RemoteBackend delegates to existing clients. Standalone Chromium commands use
-a context-local Scope, restored on exit. The process-wide Chromium outage flag
-still applies to chromium/src. Use query-level filters in compare workers.
+a context-local path prefix, restored on exit. Use query-level filters in compare workers.
 The renderers emit [v1 comparison JSON](compare.schema.json), including a
 distinct brief shape. Doctor records routing and index metadata in a per-probe
 context, without making extra network requests.
