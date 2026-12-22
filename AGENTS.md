@@ -1,7 +1,7 @@
 - Stdlib-only Python 3.13+, packaged as the `cross-engine` console script (`pyproject.toml`,
   entry `cross_engine:run`). Install for dev: `uv tool install --editable .`. Files:
   - `cross_engine.py`: CLI, `compare`, `doctor`, and the gecko searchfox client.
-  - `chromium.py`: source.chromium.org (Grimoire) client and CLI, for blink/chromium.
+  - `chromium.py`: Chromium mirror client (Sourcegraph, GitHub) and CLI, for blink/chromium.
     Based on jclay/chromium-search (MIT); keep its header and the LICENSE line.
   - `webkit.py`: WebKit client and CLI (searchfox wubkat first, Sourcegraph fallback,
     GitHub raw for cat).
@@ -15,18 +15,11 @@
   - `cross_engine_mcp.py`: read-only stdio protocol. Roots are fixed at startup.
   - `tests/test_*.py`: offline tests (mocked HTTP).
 - Backend and compare-mode internals: `docs/modes.md`. Read it before changing either.
-- `chromium.py` vs upstream (fork at `~/perf/chromium-search`): adds ls/log/repos,
-  `--project/--repo/--path`, `main(argv)`/`search_all`/`fetch_history` for compare, and
-  `_send_batch` error handling; drops the Windows console setup.
+- `chromium.py` keeps the CLI and formatting from upstream (fork at `~/perf/chromium-search`)
+  but not its source.chromium.org client. Don't add that client back (`docs/modes.md`).
 - `compare` calls `chromium.search_all` and `webkit.search_files` from threads. Use a
-  `file:^dir/` filter there. Standalone Chromium scope is context-local.
-- Grimoire `/batch` calls return 200 with the real status inside. `_send_batch` raises on
-  inner errors and retries 401s with a fresh request; `CR_SEARCH_DEBUG=1` prints the raw
-  envelope. Look at that before guessing at a failure.
-- source.chromium.org 401s (since 2026-11-30) switch chromium/src to the GitHub-mirror
-  fallback (`docs/modes.md`); `CR_SEARCH_FALLBACK=off` tests Grimoire alone.
-- Grimoire treats bare text as regex (`query_for_chromium` escapes terms) and mishandles
-  `(^|...)`, so anchors stay outside groups.
+  `file:^dir/` filter there. The standalone `--path` prefix is context-local.
+- Bare text in a chromium query is a regex (`query_for_chromium` escapes terms).
 - webkit: Sourcegraph line numbers are 0-based (add 1); raw files need a non-default
   User-Agent. Send raw.githubusercontent.com requests without auth.
 - One engine failing becomes an `errors` entry; `compare` still succeeds.

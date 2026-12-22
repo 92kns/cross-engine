@@ -44,11 +44,3 @@ jobs:
       - name: Research probes on manual runs
         if: ${{ github.event_name == 'workflow_dispatch' && !cancelled() }}
         run: uv run --python 3.13 cross_engine.py doctor --research --json
-      - name: Check Grimoire search without the mirror
-        if: ${{ !cancelled() }}
-        env:
-          CR_SEARCH_FALLBACK: "off"
-        shell: bash
-        run: |
-          uv run --python 3.13 cross_engine.py compare ResizeObserver --engines blink -L 1 --json |
-            jq -e 'select(.results[0].source == "grimoire") // error(tostring)'

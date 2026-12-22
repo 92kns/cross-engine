@@ -175,9 +175,6 @@ def run_engine(
     fallback = take_fallback_notes()
     if fallback:
         res.notes += fallback
-        for r in res.rows:
-            if r.source == "grimoire":
-                r.source = "github-mirror"
     if not show_all:
         kept = [r for r in res.rows if not r.vendored]
         hidden = len(res.rows) - len(kept)

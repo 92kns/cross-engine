@@ -97,13 +97,9 @@ class DoctorTests(unittest.TestCase):
     def test_chromium_mirror_read(self):
         fake = backend("blink")
         fake.read.side_effect = chromium.fetch_file_contents
-        with (
-            patch.object(chromium, "_use_mirror", return_value=True),
-            patch.object(chromium, "mirror_file", return_value=["line"]),
-        ):
+        with patch.object(chromium.webkit, "_github_raw", return_value=b"line\n"):
             status, output = doctor(fake, args=["--verbose", "--json"])
         self.assertEqual(status, 0)
         cat = json.loads(output)["checks"][-1]
-        self.assertTrue(cat["fallback"])
+        self.assertFalse(cat["fallback"])
         self.assertEqual(cat["backend"], "github-mirror")
-        self.assertIn("raw.githubusercontent.com", cat["notes"][0])

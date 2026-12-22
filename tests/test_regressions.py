@@ -9,7 +9,6 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import chromium
 import cross_engine as cli
 import cross_engine_mcp as mcp
 from cross_engine_cache import Cache
@@ -258,7 +257,6 @@ class Reliability(unittest.TestCase):
                     self.assertTrue(res.data["partial"])
             with (
                 patch.dict(os.environ, GH_TOKEN="dummy"),
-                patch.object(chromium, "FALLBACK", "always"),
                 patch("urllib.request.urlopen") as http,
             ):
                 http.return_value.__enter__.return_value.read.return_value = b"[]"

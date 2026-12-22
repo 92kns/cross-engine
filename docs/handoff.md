@@ -7,8 +7,7 @@ The version remains 0.3.0. No tag, push or publication was made.
 **Release recommendation** — Review and commit the follow-up, including
 [the process tests](../tests/test_mcp_process.py) and
 [the schema check](../tests/check_schema.py). Wait for the required Linux
-CI job on that revision before tagging. The live job is advisory. Grimoire
-returned 401 during review, so the direct Grimoire probe may still fail.
+CI job on that revision before tagging. The live job is advisory.
 
 ## What changed
 

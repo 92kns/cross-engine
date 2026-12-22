@@ -81,22 +81,19 @@ class CompareContract(unittest.TestCase):
 
         def capture(name, **kwargs):
             barrier.wait(timeout=5)
-            seen[name] = chromium.scope()
+            seen[name] = chromium.path_prefix()
 
-        before = chromium.scope()
+        before = chromium.path_prefix()
         with (
             patch.object(chromium, "run_find", side_effect=capture),
             ThreadPoolExecutor(2) as pool,
         ):
             list(
                 pool.map(
-                    lambda name: chromium.main(
-                        ["find", name, "--repo", name, "--path", name]
-                    ),
+                    lambda name: chromium.main(["find", name, "--path", name]),
                     ["one", "two"],
                 )
             )
-        self.assertEqual(chromium.scope(), before)
+        self.assertEqual(chromium.path_prefix(), before)
         for name in ("one", "two"):
-            self.assertEqual(seen[name].repo, name)
-            self.assertEqual(seen[name].prefix, name + "/")
+            self.assertEqual(seen[name], name + "/")

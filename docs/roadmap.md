@@ -6,7 +6,7 @@ research and local development.
 
 Keep Python 3.13+, the standard library, the console entry point, existing CLI
 syntax, aliases and JSON fields. Preserve concurrent, independent engine results,
-the Chromium mirror fallback, licenses and attribution. Only query external
+the Chromium mirrors, licenses and attribution. Only query external
 services on demand. Introduce separate models, execution, backend adapters and
 renderers incrementally while retaining the existing clients.
 
@@ -22,7 +22,7 @@ Do not push or publish.
   request configuration. Isolate concurrent scopes. Add schema_version 1 and a
   JSON Schema for comparison output including brief. Add doctor --json and
   --verbose for availability, timing, fallback, errors and index freshness
-  where known. Keep non-blocking Grimoire CI.
+  where known.
 - [x] **2. Local checkouts (Medium).** Support single-engine search, find, cat,
   ls and applicable comparisons. Configure CROSS_ENGINE_{GECKO,CHROMIUM,WEBKIT}_ROOT
   with per-invocation engine root overrides for worktrees. Blink shares

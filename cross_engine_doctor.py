@@ -27,7 +27,11 @@ DOCTOR_CAT = {
 def _probe(backend: Backend, check: str) -> dict:
     engine = backend.engine
     primary = (
-        "grimoire" if engine == "blink" else "github" if check == "cat" else "searchfox"
+        chromium.SOURCE
+        if engine == "blink"
+        else "github"
+        if check == "cat"
+        else "searchfox"
     )
     detail = ""
     error = None
